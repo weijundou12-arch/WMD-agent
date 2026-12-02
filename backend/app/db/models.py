@@ -81,3 +81,40 @@ class EvidenceModel(Base):
     rerank_score: Mapped[float] = mapped_column(Float)
 
     qa_run: Mapped[QARunModel] = relationship(back_populates="evidence")
+
+
+class HarnessRunModel(Base):
+    __tablename__ = "harness_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    task_id: Mapped[str] = mapped_column(String(128), index=True)
+    status: Mapped[str] = mapped_column(String(64), index=True)
+    skill_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    plan: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    guardrails: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    budget: Mapped[dict] = mapped_column(JSON, default=dict)
+    response_trace_id: Mapped[str] = mapped_column(String(64), index=True)
+    metadata_json: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+
+
+class WikiPageModel(Base):
+    __tablename__ = "wiki_pages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    slug: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    title: Mapped[str] = mapped_column(Text)
+    question: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(64), index=True)
+    confidence: Mapped[str] = mapped_column(String(64))
+    confidence_score: Mapped[float] = mapped_column(Float)
+    sections: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    evidence: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    tags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    task_id: Mapped[str] = mapped_column(String(128), index=True)
+    skill_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    source_trace_id: Mapped[str] = mapped_column(String(64), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))

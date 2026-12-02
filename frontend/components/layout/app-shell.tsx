@@ -2,7 +2,19 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { BarChart3, BookOpen, Clock3, Database, Globe2, Home, MessageSquareText, Settings, Stethoscope } from "lucide-react";
+import {
+  BarChart3,
+  BookOpen,
+  Clock3,
+  Database,
+  Globe2,
+  Home,
+  LibraryBig,
+  MessageSquareText,
+  Settings,
+  Stethoscope,
+  Workflow
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const nav = [
@@ -10,6 +22,8 @@ const nav = [
   { href: "/chat", label: "Agent Workspace", icon: MessageSquareText },
   { href: "/web-search", label: "Web Search Agent", icon: Globe2 },
   { href: "/medical-rag", label: "Medical RAG Agent", icon: Stethoscope },
+  { href: "/workflows", label: "Agent Harness", icon: Workflow },
+  { href: "/wiki", label: "LLM Wiki", icon: LibraryBig },
   { href: "/history", label: "History", icon: Clock3 },
   { href: "/literature", label: "Literature", icon: BookOpen },
   { href: "/evidence", label: "Evidence", icon: Database },

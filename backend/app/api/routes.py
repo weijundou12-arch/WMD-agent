@@ -4,15 +4,8 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException
 
-from app.agents.context import contextualize_question
-from app.agents.router import QueryRouter
-from app.agents.web_search_agent import WebSearchAgent
-from app.rag.confidence import (
-    calculate_evidence_confidence,
-    confidence_label,
-    confidence_limitations,
-)
-from app.rag.pipeline import MedicalRAGPipeline
+from app.harness.registry import skill_registry
+from app.harness.runtime import HarnessRuntime
 from app.rag.retrieval import paper_to_chunks
 from app.schemas.chat import (
     ChatRequest,
@@ -23,15 +16,17 @@ from app.schemas.chat import (
     PubMedSearchRequest,
     WebSearchRequest,
 )
+from app.schemas.harness import HarnessRun, HarnessRunRequest, WikiGenerateRequest, WikiPage
 from app.search.pubmed import LiteratureSearchClient
 from app.search.web import WebSearchClient
-from app.services.answering import synthesize_answer
+from app.services.orchestrator import AgentOrchestrator
 from app.services.store import new_trace_id, store
+from app.wiki.service import WikiService
 
 router = APIRouter()
-query_router = QueryRouter()
-medical_pipeline = MedicalRAGPipeline()
-web_agent = WebSearchAgent()
+orchestrator = AgentOrchestrator()
+harness_runtime = HarnessRuntime(orchestrator=orchestrator, repository=store)
+wiki_service = WikiService(store)
 literature_client = LiteratureSearchClient()
 web_client = WebSearchClient()
 
@@ -43,17 +38,7 @@ async def health() -> dict[str, str]:
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
-    contextual_question, _, _ = contextualize_question(request.question, request.conversation_history)
-    decision = query_router.route(contextual_question, request.mode, request.language)
-    if decision.query_type == "medical_literature_rag":
-        response = await medical_pipeline.ask(request, decision)
-    elif decision.query_type == "web_search":
-        response = await web_agent.answer(request, decision)
-    elif decision.query_type == "safe_response":
-        response = await _safe_response(request, decision)
-    else:
-        response = await _hybrid_response(request, decision)
-    return store.add_run(response)
+    return store.add_run(await orchestrator.run(request))
 
 
 @router.post("/search/web")
@@ -74,29 +59,17 @@ async def search_pubmed(request: PubMedSearchRequest):
 
 @router.post("/rag/ask", response_model=ChatResponse)
 async def rag_ask(request: ChatRequest) -> ChatResponse:
-    forced = request.model_copy(update={"mode": "medical_rag"})
-    contextual_question, _, _ = contextualize_question(forced.question, forced.conversation_history)
-    decision = query_router.route(contextual_question, forced.mode, forced.language)
-    response = await medical_pipeline.ask(forced, decision)
-    return store.add_run(response)
+    return store.add_run(await orchestrator.run(request, mode_override="medical_rag"))
 
 
 @router.post("/medical/ask", response_model=ChatResponse)
 async def medical_ask(request: ChatRequest) -> ChatResponse:
-    forced = request.model_copy(update={"mode": "medical_rag"})
-    contextual_question, _, _ = contextualize_question(forced.question, forced.conversation_history)
-    decision = query_router.route(contextual_question, forced.mode, forced.language)
-    response = await medical_pipeline.ask(forced, decision)
-    return store.add_run(response)
+    return store.add_run(await orchestrator.run(request, mode_override="medical_rag"))
 
 
 @router.post("/web/ask", response_model=ChatResponse)
 async def web_ask(request: ChatRequest) -> ChatResponse:
-    forced = request.model_copy(update={"mode": "web_search"})
-    contextual_question, _, _ = contextualize_question(forced.question, forced.conversation_history)
-    decision = query_router.route(contextual_question, forced.mode, forced.language)
-    response = await web_agent.answer(forced, decision)
-    return store.add_run(response)
+    return store.add_run(await orchestrator.run(request, mode_override="web_search"))
 
 
 @router.post("/rag/ingest", response_model=IngestResponse)
@@ -105,6 +78,77 @@ async def rag_ingest(request: IngestRequest) -> IngestResponse:
     store.add_paper(request.paper)
     chunks = paper_to_chunks(request.paper, request.full_text)
     return IngestResponse(paper_id=request.paper.id, chunk_count=len(chunks), status=status)
+
+
+@router.get("/skills")
+async def list_skills():
+    return {"results": skill_registry.list_skills()}
+
+
+@router.get("/skills/{skill_id}")
+async def get_skill(skill_id: str):
+    skill = skill_registry.get_skill(skill_id, activate=True)
+    if not skill:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    return skill
+
+
+@router.get("/tasks")
+async def list_tasks():
+    return {"results": skill_registry.list_tasks()}
+
+
+@router.post("/harness/run", response_model=HarnessRun)
+async def run_harness(request: HarnessRunRequest) -> HarnessRun:
+    try:
+        return await harness_runtime.run(request)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/harness/runs")
+async def list_harness_runs():
+    return {"results": store.list_harness_runs()}
+
+
+@router.get("/harness/runs/{run_id}", response_model=HarnessRun)
+async def get_harness_run(run_id: str) -> HarnessRun:
+    run = store.get_harness_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Harness run not found")
+    return run
+
+
+@router.get("/wiki/pages")
+async def list_wiki_pages():
+    return {"results": store.list_wiki_pages()}
+
+
+@router.post("/wiki/pages/generate", response_model=WikiPage)
+async def generate_wiki_page(request: WikiGenerateRequest) -> WikiPage:
+    try:
+        run = await harness_runtime.run(request)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not run.wiki_page:
+        raise HTTPException(status_code=422, detail="The selected task did not create a wiki page")
+    return run.wiki_page
+
+
+@router.get("/wiki/pages/{slug}", response_model=WikiPage)
+async def get_wiki_page(slug: str) -> WikiPage:
+    page = store.get_wiki_page(slug)
+    if not page:
+        raise HTTPException(status_code=404, detail="Wiki page not found")
+    return page
+
+
+@router.post("/wiki/pages/{slug}/publish", response_model=WikiPage)
+async def publish_wiki_page(slug: str) -> WikiPage:
+    page = wiki_service.set_status(slug, "published")
+    if not page:
+        raise HTTPException(status_code=404, detail="Wiki page not found")
+    return page
 
 
 @router.get("/papers")
@@ -174,42 +218,3 @@ async def create_eval_run() -> EvalRun:
         ],
     )
     return store.add_eval_run(eval_run)
-
-
-async def _hybrid_response(request: ChatRequest, decision) -> ChatResponse:
-    medical = await medical_pipeline.ask(request, decision)
-    web = await web_agent.answer(request, decision)
-    evidence = sorted(
-        [*medical.evidence, *web.evidence],
-        key=lambda item: item.rerank_score,
-        reverse=True,
-    )[:8]
-    score = calculate_evidence_confidence(evidence)
-    label = confidence_label(score, len(evidence))
-    limitations = confidence_limitations(label, len(evidence))
-    answer = synthesize_answer(request.question, evidence, label, limitations, request.language)
-    return ChatResponse(
-        answer=answer,
-        confidence=label,
-        confidence_score=score,
-        route=decision.query_type,
-        evidence=evidence,
-        limitations=limitations,
-        trace_id=new_trace_id(),
-        route_decision=decision,
-        trace=[
-            *medical.trace,
-            *web.trace,
-        ],
-        latency_ms=medical.latency_ms + web.latency_ms,
-        model_version="deterministic-hybrid-evidence-synthesizer-v1",
-    )
-
-
-async def _safe_response(request: ChatRequest, decision) -> ChatResponse:
-    hybrid = await _hybrid_response(request, decision)
-    safe_prefix = (
-        "这是一个高风险医学问题，我不能把检索结果转换成个人诊断或治疗指令。"
-        "下面只总结可追溯证据，并建议由合格临床医生结合个人病史判断。\n\n"
-    )
-    return hybrid.model_copy(update={"answer": safe_prefix + hybrid.answer})

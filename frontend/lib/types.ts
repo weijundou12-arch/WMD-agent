@@ -108,3 +108,127 @@ export interface EvalRun {
   mean_latency_ms: number;
   notes: string[];
 }
+
+export type SkillCategory =
+  | "planning"
+  | "retrieval"
+  | "ranking"
+  | "verification"
+  | "synthesis"
+  | "publishing";
+
+export interface SkillDefinition {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  category: SkillCategory;
+  triggers: string[];
+  allowed_tools: string[];
+  input_contract: string[];
+  output_contract: string[];
+  risk: "read_only" | "controlled_write" | "high_impact";
+  source_path: string;
+  disclosure: "summary" | "active";
+  instructions?: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface TaskTemplate {
+  id: string;
+  title: string;
+  description: string;
+  category: "research" | "medical" | "verification" | "knowledge";
+  default_mode: AgentMode;
+  default_retrieval_level: RetrievalLevel;
+  skill_ids: string[];
+  pipeline: string[];
+  deliverables: string[];
+  suggested_questions: string[];
+  publish_to_wiki: boolean;
+}
+
+export interface HarnessPolicy {
+  max_tool_calls: number;
+  max_sources: number;
+  max_retries: number;
+  max_runtime_seconds: number;
+  minimum_confidence: number;
+  require_citations: boolean;
+  allow_web_fallback: boolean;
+  human_review_for_write: boolean;
+}
+
+export interface HarnessRunRequest {
+  question: string;
+  task_id: string;
+  selected_skill_ids: string[];
+  language: string;
+  filters: SearchFilters;
+  conversation_history: ConversationTurn[];
+  policy: HarnessPolicy;
+  publish_to_wiki?: boolean | null;
+}
+
+export interface HarnessPlanStep {
+  id: string;
+  label: string;
+  skill_id?: string | null;
+  status: "pending" | "running" | "completed" | "warning" | "skipped";
+  detail: string;
+}
+
+export interface HarnessGuardrailResult {
+  name: string;
+  status: "passed" | "warning" | "blocked";
+  detail: string;
+}
+
+export interface HarnessBudgetUsage {
+  tool_calls: number;
+  sources: number;
+  retries: number;
+  elapsed_ms: number;
+  estimated_tokens: number;
+}
+
+export interface WikiSection {
+  id: string;
+  heading: string;
+  content: string;
+  citation_ids: string[];
+}
+
+export interface WikiPage {
+  id: string;
+  slug: string;
+  title: string;
+  question: string;
+  summary: string;
+  status: "draft" | "published";
+  confidence: ConfidenceLabel;
+  confidence_score: number;
+  sections: WikiSection[];
+  evidence: EvidenceItem[];
+  tags: string[];
+  task_id: string;
+  skill_ids: string[];
+  source_trace_id: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HarnessRun {
+  id: string;
+  task: TaskTemplate;
+  activated_skills: SkillDefinition[];
+  status: "completed" | "needs_review" | "insufficient" | "failed";
+  plan: HarnessPlanStep[];
+  guardrails: HarnessGuardrailResult[];
+  budget: HarnessBudgetUsage;
+  response: ChatResponse;
+  wiki_page?: WikiPage | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}

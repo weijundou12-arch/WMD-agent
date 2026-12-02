@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from app.schemas.chat import ChatResponse, EvalRun, Paper
+from app.schemas.harness import HarnessRun, WikiPage
 
 
 class InMemoryStore:
@@ -13,6 +14,8 @@ class InMemoryStore:
         self.papers: dict[str, Paper] = {}
         self.runs: dict[str, ChatResponse] = {}
         self.eval_runs: list[EvalRun] = []
+        self.harness_runs: dict[str, HarnessRun] = {}
+        self.wiki_pages: dict[str, WikiPage] = {}
 
     def add_paper(self, paper: Paper) -> Paper:
         self.papers[paper.id] = paper
@@ -58,6 +61,34 @@ class InMemoryStore:
 
     def list_eval_runs(self) -> list[EvalRun]:
         return self.eval_runs
+
+    def add_harness_run(self, run: HarnessRun) -> HarnessRun:
+        self.harness_runs[run.id] = run
+        return run
+
+    def get_harness_run(self, run_id: str) -> HarnessRun | None:
+        return self.harness_runs.get(run_id)
+
+    def list_harness_runs(self) -> list[HarnessRun]:
+        return sorted(
+            self.harness_runs.values(),
+            key=lambda item: item.created_at,
+            reverse=True,
+        )
+
+    def add_wiki_page(self, page: WikiPage) -> WikiPage:
+        self.wiki_pages[page.slug] = page
+        return page
+
+    def get_wiki_page(self, slug: str) -> WikiPage | None:
+        return self.wiki_pages.get(slug)
+
+    def list_wiki_pages(self) -> list[WikiPage]:
+        return sorted(
+            self.wiki_pages.values(),
+            key=lambda item: item.updated_at,
+            reverse=True,
+        )
 
 
 store = InMemoryStore()

@@ -11,8 +11,8 @@ settings = get_settings()
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
-    description="Evidence-first medical web search and literature RAG agent.",
+    version="0.2.0",
+    description="Evidence-first research agent with medical RAG, live web search, skills, harness, and wiki artifacts.",
 )
 
 app.add_middleware(

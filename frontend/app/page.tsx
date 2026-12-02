@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, BarChart3, BookOpen, SearchCheck } from "lucide-react";
+import { ArrowRight, BarChart3, BookOpen, LibraryBig, SearchCheck, Workflow } from "lucide-react";
 import { buttonStyles } from "@/components/ui/button";
 
 const features = [
@@ -17,6 +17,16 @@ const features = [
     icon: BarChart3,
     title: "Trace & Evaluation",
     text: "Run traces, confidence scores, evidence cards, latency, and evaluation metrics ready for RAGAS or DeepEval."
+  },
+  {
+    icon: Workflow,
+    title: "Agent Harness",
+    text: "Reusable task templates, progressive skills, budgets, guardrails, and framework-ready execution traces."
+  },
+  {
+    icon: LibraryBig,
+    title: "Evidence Wiki",
+    text: "Versioned knowledge pages generated from completed runs, with citations and human review before publishing."
   }
 ];
 
@@ -42,6 +52,9 @@ export default function HomePage() {
             <Link href="/evaluation" className={buttonStyles("secondary")}>
               View Dashboard
             </Link>
+            <Link href="/workflows" className={buttonStyles("secondary")}>
+              Run Harness
+            </Link>
           </div>
         </div>
 
@@ -66,7 +79,7 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section className="mx-auto mt-6 grid max-w-7xl gap-4 md:grid-cols-3">
+      <section className="mx-auto mt-6 grid max-w-7xl gap-4 md:grid-cols-2 xl:grid-cols-5">
         {features.map((feature) => {
           const Icon = feature.icon;
           return (

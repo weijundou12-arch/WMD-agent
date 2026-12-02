@@ -12,6 +12,8 @@ WMD-agent 不是一个只依赖模型记忆的聊天框。它将系统拆成两�
 - **Web Search Agent**：面向价格、政策、新闻、院校、旅行和其他动态问题，执行在线搜索、页面抽取、来源排序、交叉验证，再由模型生成带引用的回答。
 - **Medical RAG Agent**：面向医学证据问题，只允许 PubMed / Europe PMC 文献进入医学结论，并通过多轮召回、重排和 Evidence Gate 控制回答强度。
 
+在两条证据链之上，项目现在增加了一个框架无关的 **Agent Harness**：任务模板负责定义目标，`SKILL.md` 负责按需加载专业流程，Harness 负责预算、guardrail、trace 和人工确认，最终可将研究运行沉淀成版本化的 **LLM Wiki** 页面。
+
 核心原则只有一句：**先找证据，再判断证据是否足够，最后回答。**
 
 ## 项目亮点
@@ -26,6 +28,9 @@ WMD-agent 不是一个只依赖模型记忆的聊天框。它将系统拆成两�
 - 新开页面默认创建空白会话；历史会话保存在浏览器本地，可从 History 页面恢复。
 - 支持 Google Custom Search、SerpAPI、Tavily、Brave Search、Exa，以及不稳定的无密钥 HTML fallback。
 - 支持 OpenAI-compatible `chat/completions` 接口进行基于证据的 Web 答案综合。
+- 内置 5 个研究任务模板和 8 个可移植 Skill，采用渐进披露而不是把所有指令塞进系统提示词。
+- Agent Harness 统一记录任务计划、激活技能、工具预算、引用检查、置信度门槛和 Wiki 产物。
+- LLM Wiki 从真实研究 run 生成草稿，保留来源 trace、证据卡片、版本号和人工发布步骤。
 
 ## 系统架构
 
@@ -34,6 +39,10 @@ flowchart LR
     U["User"] --> UI["Next.js Agent Workspace"]
     UI --> API["FastAPI API"]
     API --> R["Query Router"]
+    API --> TH["Agent Harness"]
+    TH --> TS["Task Templates"]
+    TH --> SK["Progressive Skills"]
+    TH --> R
 
     R --> W["Web Search Agent"]
     R --> M["Medical RAG Agent"]
@@ -58,6 +67,9 @@ flowchart LR
     WA --> EV["Evidence / Trace / Evaluation"]
     MA --> EV
     EV --> UI
+    TH --> GU["Budgets + Guardrails"]
+    EV --> WK["Versioned Evidence Wiki"]
+    WK --> UI
 
     API -. deployment services .-> PG["PostgreSQL"]
     API -. deployment services .-> QD["Qdrant"]
@@ -121,6 +133,39 @@ Basic 与 Advanced 的区别：
 
 Pure Medical RAG 不会把普通网页混入医学证据。需要论文证据与最新网页信息共同回答时，请使用 `/chat` 的 Hybrid 模式。
 
+## Agent Harness、Skills 与 LLM Wiki
+
+Harness 不是第三套检索系统，而是 Web Search 与 Medical RAG 之上的执行层：
+
+```text
+Task Template
+  -> Discover skill name + description
+  -> Activate only selected SKILL.md instructions
+  -> Build an explicit execution plan
+  -> Run Web / Medical / Hybrid evidence pipeline
+  -> Enforce citation, confidence, source, tool, and runtime budgets
+  -> Persist trace and review state
+  -> Create a versioned Wiki draft when requested
+```
+
+当前任务模板：
+
+| Task | Route | Main deliverable |
+| --- | --- | --- |
+| Deep Research Brief | Hybrid | 多来源研究简报与 Wiki 草稿 |
+| Systematic Literature Map | Medical RAG | 研究类型、结局与证据缺口地图 |
+| Clinical Evidence Brief | Medical RAG | 严格门控的临床证据摘要 |
+| Live Claim Fact Check | Web Search | 当前事实核查与矛盾来源 |
+| Evidence Wiki Builder | Hybrid | 可更新、可审阅的知识页面 |
+
+`skills/*/SKILL.md` 遵循开放的 Agent Skills 目录约定：列表接口只返回名称和描述；任务真正激活 Skill 时才加载完整 instructions。这样既能控制上下文成本，也能让 Skill 独立版本化、审查和迁移。
+
+Harness 核心不绑定单一框架。当前直接调用项目现有执行器，同时保留以下适配边界：
+
+- OpenAI Agents SDK：agents、handoffs、tool guardrails、sessions 和 tracing。
+- LangGraph：持久状态、checkpoint、interrupt/resume 和 long-running workflow。
+- MCP：将外部能力区分为 model-controlled tools、application-controlled resources 与 user-controlled prompts。
+
 ## Evidence Gate
 
 每条医学证据不是只看相似度，而是进行加权评分：
@@ -154,6 +199,8 @@ Evidence Score =
 | `/web-search` | 独立的在线 Web QA 工作区 |
 | `/medical-rag` | 独立的医学文献 RAG 工作区 |
 | `/chat` | Auto / Web / Medical / Hybrid 路由工作区 |
+| `/workflows` | Task Templates、Skill 激活、预算和 guardrail 的 Agent Harness |
+| `/wiki` | 版本化 Evidence Wiki、人工审阅和证据侧栏 |
 | `/literature` | PubMed / Europe PMC 文献搜索与导入 |
 | `/evidence` | 已记录证据浏览 |
 | `/evaluation` | Trace 派生的 MVP 指标面板 |
@@ -185,6 +232,8 @@ Evidence Score =
 - HTTPX + BeautifulSoup + lxml
 - PubMed NCBI E-utilities + Europe PMC REST API
 - OpenAI-compatible chat completion endpoint
+- Framework-independent task harness with OpenAI Agents SDK / LangGraph adapter boundaries
+- Agent Skills-compatible `SKILL.md` packages
 - pytest + Ruff
 
 **Deployment services**
@@ -217,14 +266,17 @@ Evidence Score =
 │   │   ├── api/                   # FastAPI routes
 │   │   ├── core/                  # Runtime settings
 │   │   ├── db/                    # Persistence models / session layer
+│   │   ├── harness/               # Skill registry, tasks, budgets, guardrails
 │   │   ├── rag/                   # Retrieval, rerank, confidence gate
 │   │   ├── schemas/               # Request / response contracts
 │   │   ├── search/                # Web and literature clients
-│   │   ├── services/              # LLM, synthesis, run store
+│   │   ├── services/              # LLM, orchestration, synthesis, run store
+│   │   ├── wiki/                  # Versioned evidence wiki builder
 │   │   └── main.py
 │   ├── tests/
 │   ├── Dockerfile
 │   └── pyproject.toml
+├── skills/                         # Portable SKILL.md workflow packages
 ├── worker/                         # Background worker entry point
 ├── docs/                           # Architecture, RAG, evaluation, UI notes
 ├── docker-compose.yml
@@ -374,6 +426,14 @@ docker compose down -v
 | `GET` | `/api/papers/{paper_id}` | 单篇论文 metadata |
 | `GET` | `/api/evidence/{answer_id}` | 某次回答的证据 |
 | `GET` | `/api/traces/{run_id}` | Route 与 Agent trace |
+| `GET` | `/api/skills` | Skill discovery metadata（渐进披露） |
+| `GET` | `/api/skills/{skill_id}` | 激活并读取完整 Skill instructions |
+| `GET` | `/api/tasks` | 可运行的研究任务模板 |
+| `POST` | `/api/harness/run` | 运行 Task + Skills + budgets + guardrails |
+| `GET` | `/api/harness/runs` | Harness 运行历史 |
+| `GET` | `/api/wiki/pages` | Wiki 页面列表 |
+| `POST` | `/api/wiki/pages/generate` | 从证据研究生成 Wiki 草稿 |
+| `POST` | `/api/wiki/pages/{slug}/publish` | 人工确认后发布 Wiki 页面 |
 | `GET` | `/api/eval/runs` | Evaluation runs |
 | `POST` | `/api/eval/run` | 创建一次 MVP evaluation 汇总 |
 | `GET` | `/api/health` | 健康检查 |
@@ -444,6 +504,34 @@ curl -X POST http://localhost:8000/api/medical/ask \
 }
 ```
 
+### Agent Harness 示例
+
+```bash
+curl -X POST http://localhost:8000/api/harness/run \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "question": "2026 年 GLP-1 对骨骼健康的最新证据是什么？",
+    "task_id": "deep-research-brief",
+    "selected_skill_ids": [],
+    "language": "zh",
+    "filters": {"study_type": [], "open_access_only": false},
+    "conversation_history": [],
+    "policy": {
+      "max_tool_calls": 18,
+      "max_sources": 12,
+      "max_retries": 3,
+      "max_runtime_seconds": 180,
+      "minimum_confidence": 0.70,
+      "require_citations": true,
+      "allow_web_fallback": true,
+      "human_review_for_write": true
+    },
+    "publish_to_wiki": true
+  }'
+```
+
+返回结构额外包含 `task`、`activated_skills`、`plan`、`guardrails`、`budget` 和可选的 `wiki_page`。默认 Wiki 写入先生成 `draft`，用户在 `/wiki` 审阅后再发布。
+
 ### 上下文追问
 
 API 通过 `conversation_history` 接收最近对话。前端会自动传递同一会话中的历史轮次：
@@ -484,7 +572,7 @@ npm run typecheck
 npm run build
 ```
 
-当前自动化测试覆盖 Query Router、Evidence Gate、严格医学来源过滤，以及多轮地点上下文恢复。
+当前自动化测试覆盖 Query Router、Evidence Gate、严格医学来源过滤、多轮地点上下文恢复、Skill 渐进披露、Harness fail-closed guardrail 和 Wiki 版本更新。
 
 ## 当前完成度
 
@@ -498,6 +586,9 @@ npm run build
 | 严格医学来源审计 | Available | 排除 demo / web / wiki / commercial |
 | 三轮 query rewrite + Evidence Gate | Available | Advanced Medical RAG |
 | 会话上下文与 History | Available | 浏览器本地保存，最多 80 个 session |
+| Task Templates + Agent Harness | Available | 5 个任务，预算、guardrail、trace 与 review state |
+| Agent Skills | Available | 8 个可移植 `SKILL.md`，按任务渐进激活 |
+| LLM Wiki | Available | 证据页面、稳定 slug、版本、草稿审阅与发布 |
 | PostgreSQL / Qdrant / Redis / MinIO | Scaffolded | Compose 已配置，尚未成为默认问答存储路径 |
 | Dense embedding / cross-encoder reranker | Planned | 当前为 lexical/dense proxy 与启发式 rerank |
 | PMC OA 全文 RAG | Planned | 仅使用合规 OA bulk/OAI/FTP/cloud 来源 |
@@ -511,8 +602,10 @@ npm run build
 3. 使用 PMC Open Access Subset 的官方 OAI/FTP/cloud 渠道导入 XML/BioC 全文。
 4. 增加 section-aware contextual chunking、研究类型识别和 entity expansion。
 5. 将 run、paper、chunk、evidence、session 持久化到 PostgreSQL / Qdrant / MinIO。
-6. 引入 RAGAS / DeepEval 数据集评估，并区分 faithfulness、citation precision、recall@k、MRR、nDCG、延迟和成本。
-7. 增加认证、日志脱敏、速率限制、任务队列和生产监控。
+6. 增加 LangGraph durable checkpoint / interrupt adapter，以及 OpenAI Agents SDK handoff / tracing adapter。
+7. 将外部检索能力暴露为 MCP tools，把 Wiki 和论文库暴露为 MCP resources。
+8. 引入 RAGAS / DeepEval 数据集评估，并区分 faithfulness、citation precision、recall@k、MRR、nDCG、延迟和成本。
+9. 增加认证、日志脱敏、速率限制、任务队列和生产监控。
 
 ## 生产部署建议
 

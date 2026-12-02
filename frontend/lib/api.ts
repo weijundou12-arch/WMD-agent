@@ -1,4 +1,15 @@
-import type { ChatRequest, ChatResponse, EvalRun, EvidenceItem, Paper } from "./types";
+import type {
+  ChatRequest,
+  ChatResponse,
+  EvalRun,
+  EvidenceItem,
+  HarnessRun,
+  HarnessRunRequest,
+  Paper,
+  SkillDefinition,
+  TaskTemplate,
+  WikiPage
+} from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
 
@@ -65,6 +76,44 @@ export function listEvalRuns() {
 
 export function runEvaluation() {
   return apiFetch<EvalRun>("/api/eval/run", { method: "POST" });
+}
+
+export function listSkills() {
+  return apiFetch<{ results: SkillDefinition[] }>("/api/skills");
+}
+
+export function getSkill(skillId: string) {
+  return apiFetch<SkillDefinition>(`/api/skills/${skillId}`);
+}
+
+export function listTasks() {
+  return apiFetch<{ results: TaskTemplate[] }>("/api/tasks");
+}
+
+export function runHarness(request: HarnessRunRequest) {
+  return apiFetch<HarnessRun>("/api/harness/run", {
+    method: "POST",
+    body: JSON.stringify(request)
+  });
+}
+
+export function listHarnessRuns() {
+  return apiFetch<{ results: HarnessRun[] }>("/api/harness/runs");
+}
+
+export function listWikiPages() {
+  return apiFetch<{ results: WikiPage[] }>("/api/wiki/pages");
+}
+
+export function generateWikiPage(request: HarnessRunRequest) {
+  return apiFetch<WikiPage>("/api/wiki/pages/generate", {
+    method: "POST",
+    body: JSON.stringify(request)
+  });
+}
+
+export function publishWikiPage(slug: string) {
+  return apiFetch<WikiPage>(`/api/wiki/pages/${slug}/publish`, { method: "POST" });
 }
 
 export const apiBaseUrl = API_BASE;
