@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import router
+from app.api.routes import router, workflows
 from app.core.config import get_settings
 
 
 settings = get_settings()
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        yield
+    finally:
+        await workflows.shutdown()
+
+
 app = FastAPI(
     title=settings.app_name,
     version="0.2.0",
     description="Evidence-first research agent with medical RAG, live web search, skills, harness, and wiki artifacts.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

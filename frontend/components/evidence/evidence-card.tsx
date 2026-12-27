@@ -2,6 +2,19 @@ import { ExternalLink, FileText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import type { EvidenceItem } from "@/lib/types";
 
+const researchLabels = {
+  paper: "Peer-reviewed paper",
+  preprint: "Preprint",
+  case_study: "First-party case study",
+  documentation: "First-party documentation"
+};
+const provenanceLabels = {
+  arxiv_api: "arXiv API",
+  official_search: "Live web index",
+  official_page: "Live first-party page",
+  curated_note: "Curated note"
+};
+
 export function EvidenceCard({ item, index }: { item: EvidenceItem; index: number }) {
   const score = Math.round(item.rerank_score * 100);
   const retrieval = Math.round(item.retrieval_score * 100);
@@ -15,8 +28,14 @@ export function EvidenceCard({ item, index }: { item: EvidenceItem; index: numbe
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={item.support_level === "direct" ? "strong" : "neutral"}>{item.support_level}</Badge>
-            <span className="text-xs font-bold text-[#687782]">Rerank {score}%</span>
+            <Badge tone={!item.research_kind && item.support_level === "direct" ? "strong" : "neutral"}>
+              {item.research_kind ? researchLabels[item.research_kind] : item.support_level}
+            </Badge>
+            <span className="text-xs font-bold text-[#687782]">
+              {item.provenance ? provenanceLabels[item.provenance] : item.model_relevance_score != null
+                ? `Model relevance ${Math.round(item.model_relevance_score * 100)}%`
+                : `Rerank ${score}%`}
+            </span>
           </div>
           <h3 className="mt-2 text-sm font-black leading-5 text-ink">{item.title}</h3>
         </div>
@@ -35,7 +54,7 @@ export function EvidenceCard({ item, index }: { item: EvidenceItem; index: numbe
         </div>
         <div className="grid grid-cols-3 gap-2">
           <MiniScore label="Retrieval" value={`${retrieval}%`} />
-          <MiniScore label="Rerank" value={`${score}%`} />
+          <MiniScore label={item.research_kind || item.model_relevance_score != null ? "Rule score" : "Rerank"} value={`${score}%`} />
           <MiniScore label="Quality" value={`${quality}%`} />
         </div>
         {item.study_type ? <div className="truncate font-semibold text-[#687782]">{item.study_type}</div> : null}
@@ -43,7 +62,7 @@ export function EvidenceCard({ item, index }: { item: EvidenceItem; index: numbe
       <div className="mt-3 flex items-center justify-between border-t border-[#e6ebe8] pt-3 text-xs">
         <span className="font-semibold text-[#176b5c]">{item.section || "Evidence snippet"}</span>
         {item.url ? (
-          <a className="inline-flex items-center gap-1 font-semibold text-ink hover:text-[#176b5c]" href={item.url} target="_blank">
+          <a className="inline-flex items-center gap-1 font-semibold text-ink hover:text-[#176b5c]" href={item.url} target="_blank" rel="noreferrer">
             Source <ExternalLink size={13} />
           </a>
         ) : null}

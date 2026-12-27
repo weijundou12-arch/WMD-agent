@@ -5,16 +5,18 @@ from uuid import uuid4
 
 from app.agents.context import contextualize_question
 from app.core.config import Settings, get_settings
+from app.core.egress import source_limit
 from app.rag.confidence import (
     calculate_evidence_confidence,
     confidence_label,
     confidence_limitations,
 )
-from app.rag.retrieval import retrieve_from_papers
+from app.rag.semantic import LiteratureRanker, RankingSession
 from app.schemas.chat import ChatRequest, ChatResponse, EvidenceItem, RouteDecision, TraceStep
 from app.search.pubmed import LiteratureSearchClient
 from app.search.web import WebSearchClient
-from app.services.answering import synthesize_answer
+from app.services.grounding import Skills, extractive_answer, generate_answer, plan_queries
+from app.services.model_gateway import ModelGateway
 from app.services.store import new_trace_id
 
 
@@ -28,8 +30,13 @@ class MedicalRAGPipeline:
         self.settings = settings or get_settings()
         self.literature_client = literature_client or LiteratureSearchClient(self.settings)
         self.web_client = web_client or WebSearchClient(self.settings)
+        self.model = ModelGateway(self.settings)
+        self.ranker = LiteratureRanker(self.settings)
 
-    async def ask(self, request: ChatRequest, route_decision: RouteDecision) -> ChatResponse:
+    async def ask(
+        self, request: ChatRequest, route_decision: RouteDecision, *,
+        skills: Skills = None, synthesize: bool = True,
+    ) -> ChatResponse:
         started = time.perf_counter()
         direct_return_threshold = self.settings.rag_confidence_threshold
         contextual_question, used_context, context_summary = contextualize_question(
@@ -67,14 +74,22 @@ class MedicalRAGPipeline:
             )
         )
         max_rounds = 3 if request.retrieval_level == "advanced" else 1
+        planned = await plan_queries(self.model, request, contextual_question, "medical", trace, skills)
         retrieval_question = self._retrieval_question(contextual_question)
         papers = []
         evidence: list[EvidenceItem] = []
         score = 0.0
         label = "insufficient"
+        gate_passed = False
+        ranking_session = RankingSession()
+        top_k = source_limit(self.settings.rag_rerank_top_k)
 
         for round_index in range(1, max_rounds + 1):
             queries = self._plan_queries(contextual_question, request.retrieval_level, round_index)
+            if planned and round_index <= 2:
+                # Broaden variant coverage on retry without discarding the local query.
+                planned_round = planned[2:] if round_index == 2 else planned[:2]
+                queries = list(dict.fromkeys([*planned_round, *queries]))[:4]
             round_started = time.perf_counter()
             trace.append(
                 TraceStep(
@@ -104,7 +119,7 @@ class MedicalRAGPipeline:
                         f"candidate pool now has {len(papers)} unique records."
                     ),
                     elapsed_ms=int((time.perf_counter() - round_started) * 1000),
-                    metadata={"bm25_top_k": 50, "dense_top_k": 50, "candidate_pool": len(papers)},
+                    metadata={"candidate_pool": len(papers)},
                 )
             )
             trace.append(
@@ -124,26 +139,33 @@ class MedicalRAGPipeline:
                 )
             )
 
-            evidence = retrieve_from_papers(
-                retrieval_question,
-                papers,
-                top_k=self.settings.rag_rerank_top_k,
-                candidate_pool_size=80 if request.retrieval_level == "advanced" else 30,
+            evidence = await self.ranker.rank(
+                question=contextual_question,
+                lexical_query=retrieval_question,
+                papers=papers,
+                top_k=top_k,
+                pool_size=80 if request.retrieval_level == "advanced" else 30,
+                advanced=request.retrieval_level == "advanced",
+                trace=trace,
+                session=ranking_session,
             )
             score = calculate_evidence_confidence(evidence)
             label = confidence_label(score, len(evidence))
+            gate_passed = score >= direct_return_threshold and len(evidence) >= 3
             trace.append(
                 TraceStep(
                     name=f"evidence_gate_round_{round_index}",
-                    status="ok" if score >= direct_return_threshold else "warning",
+                    status="ok" if gate_passed else "warning",
                     detail=(
                         f"Weighted evidence score is {score}. "
-                        f"{'Direct return allowed.' if score >= direct_return_threshold else f'Below {direct_return_threshold:.2f}; continuing recall.'}"
+                        + ("Direct return allowed." if gate_passed
+                           else "The score or minimum source count did not pass the gate.")
                     ),
                     metadata={
                         "confidence": label,
                         "score": score,
                         "threshold": direct_return_threshold,
+                        "minimum_source_count": 3,
                         "top_k_after_rerank": len(evidence),
                         "weighted_formula": (
                             "0.30*rerank + 0.20*retrieval + 0.20*source_quality + "
@@ -153,16 +175,17 @@ class MedicalRAGPipeline:
                 )
             )
 
-            if score >= direct_return_threshold:
+            if gate_passed:
                 break
 
-        if score < direct_return_threshold:
+        if not gate_passed:
             trace.append(
                 TraceStep(
                     name="insufficient_literature_gate",
                     status="warning",
                     detail=(
-                        f"Pure Medical RAG stayed below {direct_return_threshold:.2f} after the configured recall rounds. "
+                        f"Medical RAG did not pass the {direct_return_threshold:.2f} score and "
+                        "three-source gate after the configured retrieval rounds. "
                         "The agent will answer only from retrieved paper evidence; use Hybrid mode for web corroboration."
                     ),
                     metadata={
@@ -180,49 +203,37 @@ class MedicalRAGPipeline:
                 detail=(
                     f"Selected {len(evidence)} reranked paper evidence snippets."
                     if evidence
-                    else "No paper evidence selected after BM25+dense recall and reranking."
+                    else "No qualifying paper evidence was selected."
                 ),
                 metadata={
-                    "basic_rag": "BM25 + dense retrieval",
-                    "advanced_rag": "multi-query + hybrid recall + reranker + weighted evidence gate",
-                    "top_k": self.settings.rag_rerank_top_k,
+                    "basic_rag": "BM25 + terminology matching",
+                    "advanced_rag": "multi-query retrieval with optional dense fusion and model reranking",
+                    "model_reranked_sources": sum(item.model_relevance_score is not None for item in evidence),
+                    "top_k": top_k,
                 },
             )
         )
-        trace.append(
-            TraceStep(
-                name="answer_generation",
-                status="ok",
-                detail="Generated the final answer from selected evidence, limitations, confidence, and citation metadata.",
-            )
-        )
-        trace.append(
-            TraceStep(
-                name="gpt4_style_comparison",
-                status="ok",
-                detail="Added a GPT-4-style cross-check over the same strict PubMed / Europe PMC evidence set.",
-                metadata={"comparison_basis": "same reranked paper evidence", "strict_medical_sources_only": True},
-            )
-        )
-
         limitations = confidence_limitations(label, len(evidence))
-        if any(item.source_type == "demo" for item in evidence):
-            limitations.insert(
-                0,
-                "Demo mode is active; evidence records are placeholders and must not be used for biomedical conclusions.",
+        answer, model = None, None
+        if synthesize:
+            answer, model = await generate_answer(
+                self.model, request, contextual_question, evidence, label, limitations,
+                "medical", trace, skills,
             )
-        answer = synthesize_answer(
-            contextual_question if used_context else request.question,
-            evidence,
-            confidence=label,
-            limitations=limitations,
-            language=request.language,
-        )
-        if used_context:
-            answer = _replace_question_with_context_note(answer, request.question, context_summary, request.language)
+            if not answer:
+                answer = extractive_answer(
+                    evidence, label, limitations, request.language, medical=True,
+                )
+            trace.append(
+                TraceStep(
+                    name="answer_generation",
+                    status="ok" if model else "warning",
+                    detail="Generated cited synthesis." if model else "Returned extractive evidence.",
+                )
+            )
         latency_ms = int((time.perf_counter() - started) * 1000)
         return ChatResponse(
-            answer=answer,
+            answer=answer or "",
             confidence=label,
             confidence_score=score,
             route=route_decision.query_type,
@@ -232,6 +243,7 @@ class MedicalRAGPipeline:
             route_decision=route_decision,
             trace=trace,
             latency_ms=latency_ms,
+            model_version=model or "deterministic-evidence-extractor-v2",
         )
 
     def _plan_queries(self, question: str, retrieval_level: str, round_index: int = 1) -> list[str]:
@@ -251,7 +263,7 @@ class MedicalRAGPipeline:
     def _medical_concept_queries(self, question: str) -> list[str]:
         lower = question.lower()
         queries: list[str] = []
-        if "司美格鲁肽" in question or "semaglutide" in lower or "glp-1" in lower:
+        if _is_glp1_bone_question(question):
             queries.extend(
                 [
                     "semaglutide bone mineral density",
@@ -275,7 +287,7 @@ class MedicalRAGPipeline:
 
     def _second_round_queries(self, question: str, concept_queries: list[str]) -> list[str]:
         lower = question.lower()
-        if "司美格鲁肽" in question or "semaglutide" in lower or "glp-1" in lower:
+        if _is_glp1_bone_question(question):
             return [
                 "semaglutide bone turnover randomized trial",
                 "GLP-1 receptor agonist bone metabolism systematic review",
@@ -296,7 +308,7 @@ class MedicalRAGPipeline:
 
     def _third_round_queries(self, question: str, concept_queries: list[str]) -> list[str]:
         lower = question.lower()
-        if "司美格鲁肽" in question or "semaglutide" in lower or "glp-1" in lower:
+        if _is_glp1_bone_question(question):
             return [
                 "incretin therapy bone mineral density osteoporosis",
                 "GLP-1RA skeletal health fracture bone density",
@@ -351,19 +363,9 @@ def _strict_authoritative_papers(papers: list) -> list:
     return filtered
 
 
-def _replace_question_with_context_note(answer: str, question: str, context_summary: str, language: str) -> str:
-    context_note = " ".join(context_summary.split())[:420]
-    if language.lower().startswith("zh"):
-        replacement = f"Question：{question}\nContext Used：系统已参考同一对话中最近几轮上下文。{context_note}"
-        return re_sub_question_block(answer, replacement, zh=True)
-    replacement = f"Question: {question}\nContext Used: Recent turns in the same chat were used. {context_note}"
-    return re_sub_question_block(answer, replacement, zh=False)
-
-
-def re_sub_question_block(answer: str, replacement: str, zh: bool) -> str:
-    import re
-
-    label = "Question：" if zh else "Question:"
-    pattern = rf"{re.escape(label)}.*?(?=\n\n(?:Model Summary|Limitations|Confidence|References|Medical Note)：?|\n\n(?:Model Summary|Limitations|Confidence|References|Medical Note):)"
-    updated = re.sub(pattern, replacement, answer, flags=re.DOTALL)
-    return updated if updated != answer else answer
+def _is_glp1_bone_question(question: str) -> bool:
+    question = question.lower()
+    return (
+        any(term in question for term in ("司美格鲁肽", "semaglutide", "glp-1"))
+        and any(term in question for term in ("骨", "bone", "bmd", "fracture", "osteoporosis", "skeletal"))
+    )

@@ -6,12 +6,11 @@ allowed-tools: hybrid-retriever,weighted-evidence-gate
 
 # Evidence Reranking
 
-1. Deduplicate records before scoring.
-2. Combine retrieval similarity with reranker relevance.
-3. Add source quality, evidence directness, recency, consistency, and study-design quality.
-4. Keep a direct but older high-quality study above a recent, weakly related page.
-5. Preserve conflicting evidence in the candidate set.
-6. Select a small final set that covers the main claim, limitations, and disagreement.
-7. Apply the configured evidence gate after reranking, not before.
+1. Keep lexical and dense ranks separate until reciprocal rank fusion.
+2. Cap the cross-encoder shortlist and include at most one passage per paper.
+3. Treat model reranking as a relevance signal. Assess evidence strength independently using source quality, support, recency, and study design.
+4. Verify a claim against the cited passage before attributing clinical support.
+5. Preserve conflicting evidence and older, directly relevant studies.
+6. Fall back to the available ranking when a provider fails. Record the stage that actually ran.
 
 Return ranked evidence and the factors that materially changed the order.

@@ -30,7 +30,7 @@ class InMemoryStore:
     def add_run(self, response: ChatResponse) -> ChatResponse:
         self.runs[response.trace_id] = response
         for evidence in response.evidence:
-            if evidence.source_type == "paper":
+            if evidence.source_type == "paper" and evidence.research_kind is None:
                 self.papers.setdefault(
                     evidence.id,
                     Paper(

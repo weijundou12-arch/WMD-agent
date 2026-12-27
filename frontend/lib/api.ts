@@ -5,10 +5,15 @@ import type {
   EvidenceItem,
   HarnessRun,
   HarnessRunRequest,
+  ModelRoutes,
   Paper,
+  RetrievalReport,
   SkillDefinition,
   TaskTemplate,
-  WikiPage
+  WikiPage,
+  WikiVersion,
+  WorkflowJob,
+  WorkflowSummary
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
@@ -74,6 +79,14 @@ export function listEvalRuns() {
   return apiFetch<{ results: EvalRun[] }>("/api/eval/runs");
 }
 
+export function getModelRoutes() {
+  return apiFetch<ModelRoutes>("/api/runtime/models");
+}
+
+export function getRetrievalReport() {
+  return apiFetch<RetrievalReport | null>("/api/eval/retrieval");
+}
+
 export function runEvaluation() {
   return apiFetch<EvalRun>("/api/eval/run", { method: "POST" });
 }
@@ -88,6 +101,34 @@ export function getSkill(skillId: string) {
 
 export function listTasks() {
   return apiFetch<{ results: TaskTemplate[] }>("/api/tasks");
+}
+
+export function listWorkflows() {
+  return apiFetch<WorkflowSummary[]>("/api/workflows");
+}
+
+export function getWorkflow(id: string) {
+  return apiFetch<WorkflowJob>(`/api/workflows/${encodeURIComponent(id)}`);
+}
+
+export function startWorkflow(request: HarnessRunRequest) {
+  return apiFetch<WorkflowJob>("/api/workflows", {
+    method: "POST",
+    body: JSON.stringify(request)
+  });
+}
+
+export function continueWorkflow(id: string) {
+  return apiFetch<WorkflowJob>(`/api/workflows/${encodeURIComponent(id)}/continue`, {
+    method: "POST"
+  });
+}
+
+export function reviewWorkflow(id: string, decision: "approve" | "reject") {
+  return apiFetch<WorkflowJob>(`/api/workflows/${encodeURIComponent(id)}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision })
+  });
 }
 
 export function runHarness(request: HarnessRunRequest) {
@@ -112,8 +153,18 @@ export function generateWikiPage(request: HarnessRunRequest) {
   });
 }
 
-export function publishWikiPage(slug: string) {
-  return apiFetch<WikiPage>(`/api/wiki/pages/${slug}/publish`, { method: "POST" });
+export function listWikiVersions(slug: string) {
+  return apiFetch<WikiVersion[]>(`/api/wiki/pages/${encodeURIComponent(slug)}/versions`);
+}
+
+export function getWikiVersion(slug: string, version: number) {
+  return apiFetch<WikiPage>(`/api/wiki/pages/${encodeURIComponent(slug)}?version=${version}`);
+}
+
+export function publishWikiPage({ slug, version }: { slug: string; version: number }) {
+  return apiFetch<WikiPage>(`/api/wiki/pages/${encodeURIComponent(slug)}/publish?version=${version}`, {
+    method: "POST"
+  });
 }
 
 export const apiBaseUrl = API_BASE;

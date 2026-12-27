@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.core.egress import ToolCategory
 from app.schemas.chat import (
     AgentMode,
     ChatResponse,
@@ -13,6 +14,7 @@ from app.schemas.chat import (
     EvidenceItem,
     RetrievalLevel,
     SearchFilters,
+    TraceStep,
 )
 
 
@@ -58,10 +60,11 @@ class TaskTemplate(BaseModel):
     deliverables: list[str]
     suggested_questions: list[str] = Field(default_factory=list)
     publish_to_wiki: bool = True
+    research_profile: Literal["agent_engineering"] | None = None
 
 
 class HarnessPolicy(BaseModel):
-    max_tool_calls: int = Field(default=18, ge=1, le=60)
+    max_tool_calls: int = Field(default=36, ge=1, le=60)
     max_sources: int = Field(default=12, ge=1, le=30)
     max_retries: int = Field(default=3, ge=0, le=6)
     max_runtime_seconds: int = Field(default=180, ge=15, le=900)
@@ -69,6 +72,7 @@ class HarnessPolicy(BaseModel):
     require_citations: bool = True
     allow_web_fallback: bool = True
     human_review_for_write: bool = True
+    allowed_tools: set[ToolCategory] | None = None
 
 
 class HarnessRunRequest(BaseModel):
@@ -102,6 +106,10 @@ class HarnessBudgetUsage(BaseModel):
     retries: int = 0
     elapsed_ms: int = 0
     estimated_tokens: int = 0
+    denied_calls: int = 0
+    requests_by_tool: dict[str, int] = Field(default_factory=dict)
+    model_input_tokens: int | None = None
+    model_output_tokens: int | None = None
 
 
 class WikiSection(BaseModel):
@@ -126,9 +134,19 @@ class WikiPage(BaseModel):
     task_id: str
     skill_ids: list[str]
     source_trace_id: str
+    source_workflow_id: str | None = None
+    model_version: str | None = None
+    research_trace: list[TraceStep] = Field(default_factory=list)
     version: int = 1
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class WikiVersion(BaseModel):
+    version: int
+    status: WikiStatus
+    source_trace_id: str
+    updated_at: datetime
 
 
 class HarnessRun(BaseModel):
@@ -148,3 +166,26 @@ class HarnessRun(BaseModel):
 class WikiGenerateRequest(HarnessRunRequest):
     task_id: str = "wiki-topic-builder"
     publish_to_wiki: bool | None = True
+
+
+WorkflowStatus = Literal[
+    "running", "paused", "awaiting_review", "completed", "insufficient",
+    "published", "rejected", "failed",
+]
+
+
+class WorkflowReview(BaseModel):
+    decision: Literal["approve", "reject"]
+
+
+class WorkflowSummary(BaseModel):
+    id: str
+    title: str
+    task_id: str
+    status: WorkflowStatus
+    created_at: datetime
+
+
+class WorkflowJob(WorkflowSummary):
+    run: HarnessRun | None = None
+    error: str | None = None

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-import httpx
-
 from app.core.config import Settings, get_settings
+from app.core.egress import outbound_client
 from app.schemas.chat import Paper, SearchFilters
+
+
+RECENT_QUERY = re.compile(r"\b(?:latest|newest|most recent)\b|最新|近期", re.IGNORECASE)
 
 
 class LiteratureSearchClient:
@@ -58,9 +61,10 @@ class LiteratureSearchClient:
             "format": "json",
             "pageSize": max_results,
             "resultType": "core",
-            "sort": "P_PDATE_D desc",
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        if RECENT_QUERY.search(query):
+            params["sort"] = "P_PDATE_D desc"
+        async with outbound_client("literature", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.get(
                 "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
                 params=params,
@@ -81,7 +85,7 @@ class LiteratureSearchClient:
             "term": term,
             "retmode": "json",
             "retmax": max_results,
-            "sort": "pub date",
+            "sort": "date_desc" if RECENT_QUERY.search(query) else "relevance",
             "tool": self.settings.app_name,
         }
         if self.settings.ncbi_email:
@@ -89,7 +93,7 @@ class LiteratureSearchClient:
         if self.settings.ncbi_api_key:
             params["api_key"] = self.settings.ncbi_api_key
 
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("literature", timeout=self.settings.request_timeout_seconds) as client:
             search_response = await client.get(
                 "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
                 params=params,

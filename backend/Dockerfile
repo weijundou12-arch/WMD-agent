@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY backend/pyproject.toml ./
 COPY backend/app ./app
+COPY skills ./skills
 COPY worker ./worker
 
 RUN pip install --no-cache-dir --upgrade pip \

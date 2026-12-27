@@ -1,15 +1,22 @@
 from __future__ import annotations
 
-from pathlib import Path
-
+from app.core.config import BACKEND_ROOT, PROJECT_ROOT
 from app.schemas.harness import SkillDefinition, TaskTemplate
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-SKILLS_ROOT = PROJECT_ROOT / "skills"
-
-
 _SKILLS = [
+    SkillDefinition(
+        id="agent-engineering-research",
+        name="Agent Engineering Research",
+        description="Compares agent papers with first-party engineering case studies.",
+        category="retrieval",
+        triggers=["agent", "harness", "deep research", "eval", "智能体", "工业实践"],
+        allowed_tools=["arxiv-search", "official-source-search"],
+        input_contract=["research question", "source budget"],
+        output_contract=["paper evidence", "industrial sources", "transfer tests"],
+        source_path="skills/agent-engineering-research/SKILL.md",
+        metadata={"medical_evidence": "excluded", "publication": "human-review"},
+    ),
     SkillDefinition(
         id="query-planning",
         name="Query Planning",
@@ -111,6 +118,24 @@ _SKILLS = [
 
 
 _TASKS = [
+    TaskTemplate(
+        id="agent-research-wiki",
+        title="Agent Engineering Research",
+        description="Research agent papers and first-party deployments; propose testable upgrades.",
+        category="knowledge",
+        default_mode="web_search",
+        research_profile="agent_engineering",
+        skill_ids=["query-planning", "agent-engineering-research", "citation-verification",
+                   "contradiction-check", "grounded-synthesis", "wiki-publisher"],
+        pipeline=["Plan the research", "Search scholarly and first-party sources",
+                  "Deduplicate and check coverage", "Verify and synthesize",
+                  "Prepare Wiki draft for review"],
+        deliverables=["Paper findings", "Engineering cases", "Transfer checks", "Versioned Wiki"],
+        suggested_questions=[
+            "Agent Harness 如何做可恢复执行、上下文管理与质量门控？",
+            "Deep Research Agent 如何做多路检索、引用验证和质量评估？",
+        ],
+    ),
     TaskTemplate(
         id="deep-research-brief",
         title="Deep Research Brief",
@@ -288,6 +313,8 @@ class SkillRegistry:
     def _load_instructions(skill: SkillDefinition) -> str:
         path = PROJECT_ROOT / skill.source_path
         if not path.exists():
+            path = BACKEND_ROOT / skill.source_path
+        if not path.is_file():
             return ""
         content = path.read_text(encoding="utf-8")
         if not content.startswith("---"):

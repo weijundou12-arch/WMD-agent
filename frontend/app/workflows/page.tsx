@@ -1,26 +1,28 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenCheck,
   CheckCircle2,
   CircleDashed,
+  Clock3,
   LibraryBig,
   Play,
   ShieldCheck,
   Sparkles,
-  Workflow
+  Workflow,
+  X
 } from "lucide-react";
 import { EvidenceCard } from "@/components/evidence/evidence-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { listSkills, listTasks, runHarness } from "@/lib/api";
-import type { HarnessPolicy, HarnessRun, TaskTemplate } from "@/lib/types";
+import { continueWorkflow, getWorkflow, listSkills, listTasks, listWorkflows, reviewWorkflow, startWorkflow } from "@/lib/api";
+import type { HarnessPolicy, HarnessRun, TaskTemplate, WorkflowJob, WorkflowStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const policy: HarnessPolicy = {
-  max_tool_calls: 18,
+  max_tool_calls: 36,
   max_sources: 12,
   max_retries: 3,
   max_runtime_seconds: 180,
@@ -30,13 +32,40 @@ const policy: HarnessPolicy = {
   human_review_for_write: true
 };
 
+const jobLabels: Record<WorkflowStatus, string> = {
+  running: "Running",
+  paused: "Interrupted",
+  awaiting_review: "Awaiting review",
+  completed: "Completed",
+  insufficient: "Insufficient evidence",
+  published: "Published",
+  rejected: "Rejected",
+  failed: "Failed"
+};
+
 export default function WorkflowsPage() {
+  const queryClient = useQueryClient();
   const tasksQuery = useQuery({ queryKey: ["task-templates"], queryFn: listTasks });
   const skillsQuery = useQuery({ queryKey: ["skills"], queryFn: listSkills });
   const [taskId, setTaskId] = useState("deep-research-brief");
   const [question, setQuestion] = useState("");
   const [publishToWiki, setPublishToWiki] = useState(true);
-  const [result, setResult] = useState<HarnessRun | null>(null);
+  const [requestLimit, setRequestLimit] = useState(String(policy.max_tool_calls));
+  const validLimit = Number.isInteger(Number(requestLimit)) && Number(requestLimit) >= 1 && Number(requestLimit) <= 60;
+  const [jobId, setJobId] = useState<string | null>(null);
+  const jobsQuery = useQuery({
+    queryKey: ["workflow-jobs"],
+    queryFn: listWorkflows,
+    refetchInterval: (query) => query.state.data?.some((job) => job.status === "running") ? 4000 : false
+  });
+  const jobQuery = useQuery({
+    queryKey: ["workflow-job", jobId],
+    queryFn: () => getWorkflow(jobId!),
+    enabled: Boolean(jobId),
+    refetchInterval: (query) => query.state.data?.status === "running" ? 1500 : false
+  });
+  const job = jobQuery.data;
+  const result = job?.run ?? null;
 
   const tasks = tasksQuery.data?.results || [];
   const skills = skillsQuery.data?.results || [];
@@ -56,13 +85,49 @@ export default function WorkflowsPage() {
     if (selectedTask) setPublishToWiki(selectedTask.publish_to_wiki);
   }, [selectedTask]);
 
+  useEffect(() => {
+    setJobId(new URLSearchParams(window.location.search).get("job"));
+  }, []);
+
+  useEffect(() => {
+    if (job?.status && job.status !== "running") {
+      void queryClient.invalidateQueries({ queryKey: ["workflow-jobs"] });
+    }
+  }, [job?.status, queryClient]);
+
+  function chooseJob(id: string | null) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("job", id);
+    else url.searchParams.delete("job");
+    window.history.replaceState(null, "", url);
+    setJobId(id);
+  }
+
+  function cacheJob(updated: WorkflowJob) {
+    queryClient.setQueryData(["workflow-job", updated.id], updated);
+    void queryClient.invalidateQueries({ queryKey: ["workflow-jobs"] });
+    if (updated.status === "published") {
+      void queryClient.invalidateQueries({ queryKey: ["wiki-pages"] });
+    }
+  }
+
   const runMutation = useMutation({
-    mutationFn: runHarness,
-    onSuccess: setResult
+    mutationFn: startWorkflow,
+    onSuccess: (started) => {
+      cacheJob(started);
+      chooseJob(started.id);
+    }
+  });
+
+  const actionMutation = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" | "continue" }) =>
+      action === "continue" ? continueWorkflow(id) : reviewWorkflow(id, action),
+    onSuccess: cacheJob,
+    onError: (_, { id }) => void queryClient.invalidateQueries({ queryKey: ["workflow-job", id] })
   });
 
   function runTask() {
-    if (!selectedTask || question.trim().length < 2) return;
+    if (!selectedTask || question.trim().length < 2 || !validLimit) return;
     runMutation.mutate({
       question: question.trim(),
       task_id: selectedTask.id,
@@ -70,7 +135,7 @@ export default function WorkflowsPage() {
       language: "zh",
       filters: { study_type: [], open_access_only: false },
       conversation_history: [],
-      policy,
+      policy: { ...policy, max_tool_calls: Number(requestLimit) },
       publish_to_wiki: publishToWiki
     });
   }
@@ -85,8 +150,7 @@ export default function WorkflowsPage() {
             </div>
             <h1 className="mt-2 text-3xl font-black text-ink">Research workflows</h1>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-[#586872]">
-              Select a durable task, progressively activate only the skills it needs, and keep every
-              retrieval, guardrail, budget decision, and knowledge artifact in one run.
+              Research runs and publication reviews
             </p>
           </div>
           <div className="grid grid-cols-3 gap-2 text-center text-xs">
@@ -108,11 +172,38 @@ export default function WorkflowsPage() {
                 active={task.id === selectedTask?.id}
                 onClick={() => {
                   setTaskId(task.id);
-                  setResult(null);
+                  chooseJob(null);
+                  actionMutation.reset();
                 }}
               />
             ))}
             {tasksQuery.isLoading ? <LoadingLine text="Loading task templates" /> : null}
+          </div>
+          <div className="mt-6">
+            <SectionLabel icon={Clock3} label="Recent runs" />
+            <div className="mt-3 divide-y divide-[#e3e9e6] rounded-md border border-[#d5ddd8] bg-white">
+              {jobsQuery.data?.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  aria-current={jobId === item.id ? "true" : undefined}
+                  onClick={() => {
+                    chooseJob(item.id);
+                    actionMutation.reset();
+                  }}
+                  className={cn(
+                    "focus-ring block w-full break-words p-3 text-left hover:bg-[#f1f7f3]",
+                    jobId === item.id && "bg-[#e6f2ed]"
+                  )}
+                >
+                  <span className="line-clamp-2 text-sm font-bold text-ink">{item.title}</span>
+                  <span className="mt-1 block text-xs text-[#52616b]">{jobLabels[item.status]}</span>
+                </button>
+              ))}
+              {jobsQuery.isLoading ? <LoadingLine text="Loading runs" /> : null}
+              {jobsQuery.data?.length === 0 ? <p className="p-3 text-xs text-[#687782]">No runs yet.</p> : null}
+              {jobsQuery.isError ? <p className="p-3 text-xs text-[#9b3d2c]">Could not load runs.</p> : null}
+            </div>
           </div>
         </aside>
 
@@ -140,7 +231,7 @@ export default function WorkflowsPage() {
                     onChange={(event) => setPublishToWiki(event.target.checked)}
                     className="h-4 w-4 accent-[#176b5c]"
                   />
-                  Create wiki draft
+                  Review for Wiki
                 </label>
               </div>
 
@@ -151,6 +242,19 @@ export default function WorkflowsPage() {
                 rows={5}
                 className="focus-ring mt-5 w-full resize-y rounded-md border border-[#ccd7d3] bg-[#fbfcfb] p-4 text-sm leading-6 text-ink placeholder:text-[#8a979d]"
               />
+              <label className="mt-3 flex flex-wrap items-center gap-2 text-xs font-bold text-[#52616b]">
+                Request limit
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  step={1}
+                  value={requestLimit}
+                  aria-invalid={!validLimit}
+                  onChange={(event) => setRequestLimit(event.target.value)}
+                  className="focus-ring h-8 w-20 rounded-md border border-[#ccd7d3] bg-white px-2 text-ink"
+                />
+              </label>
               <div className="mt-3 grid gap-3 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
                 <div className="grid min-w-0 gap-2 sm:flex sm:flex-1 sm:flex-wrap">
                   {selectedTask?.suggested_questions.slice(0, 2).map((suggestion) => (
@@ -164,7 +268,7 @@ export default function WorkflowsPage() {
                     </button>
                   ))}
                 </div>
-                <Button onClick={runTask} disabled={!selectedTask || question.trim().length < 2 || runMutation.isPending}>
+                <Button onClick={runTask} disabled={!selectedTask || question.trim().length < 2 || !validLimit || runMutation.isPending}>
                   {runMutation.isPending ? <CircleDashed className="animate-spin" size={17} /> : <Play size={17} />}
                   {runMutation.isPending ? "Running harness" : "Run workflow"}
                 </Button>
@@ -176,7 +280,45 @@ export default function WorkflowsPage() {
               ) : null}
             </div>
 
-            {result ? <RunResult result={result} /> : <WorkflowPreview task={selectedTask} />}
+            {jobQuery.isError ? (
+              <p role="alert" className="p-5 text-sm text-[#9b3d2c]">Could not load this run.</p>
+            ) : null}
+            {job ? (
+              <div className="border-b border-[#e1e7e4] p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="break-words text-base font-black text-ink">{job.title}</h2>
+                    <p className="mt-1 text-xs text-[#52616b]" role="status">{jobLabels[job.status]}</p>
+                  </div>
+                  {job.status === "paused" ? (
+                    <Button disabled={actionMutation.isPending} onClick={() => actionMutation.mutate({ id: job.id, action: "continue" })}>
+                      <Play size={16} /> Continue
+                    </Button>
+                  ) : null}
+                  {job.status === "awaiting_review" ? (
+                    <div className="flex flex-wrap gap-2">
+                      <Button disabled={actionMutation.isPending} onClick={() => actionMutation.mutate({ id: job.id, action: "approve" })}>
+                        <CheckCircle2 size={16} /> Approve &amp; publish
+                      </Button>
+                      <button
+                        type="button"
+                        disabled={actionMutation.isPending}
+                        onClick={() => actionMutation.mutate({ id: job.id, action: "reject" })}
+                        className="focus-ring flex items-center gap-2 rounded-md border border-[#d5ddd8] bg-white px-3 py-2 text-sm font-bold text-[#52616b] hover:bg-[#f5f7f6] disabled:opacity-60"
+                      >
+                        <X size={16} /> Reject
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+                {job.error || actionMutation.isError ? (
+                  <p role="alert" className="mt-2 text-sm text-[#9b3d2c]">
+                    {job.error || "Could not update this run. Check its current status and retry."}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+            {result ? <RunResult result={result} /> : !job ? <WorkflowPreview task={selectedTask} /> : null}
           </div>
         </section>
 
@@ -210,7 +352,7 @@ export default function WorkflowsPage() {
               <div>
                 <SectionLabel icon={BookOpenCheck} label={`Evidence (${result.response.evidence.length})`} />
                 <div className="mt-3 grid gap-3">
-                  {result.response.evidence.slice(0, 4).map((item, index) => (
+                  {result.response.evidence.map((item, index) => (
                     <EvidenceCard key={item.id} item={item} index={index + 1} />
                   ))}
                 </div>
@@ -282,19 +424,37 @@ function RunResult({ result }: { result: HarnessRun }) {
             </span>
           ) : null}
         </div>
+        <p className="mt-2 break-all text-xs text-[#687782]">{result.response.model_version}</p>
         <div className="mt-4 whitespace-pre-wrap text-[15px] leading-7 text-[#263844]">{result.response.answer}</div>
       </div>
       <div className="border-t border-[#e1e7e4] p-5">
-        <SectionLabel icon={Workflow} label="Completed route" />
+        <SectionLabel icon={Workflow} label="Execution trace" />
+        {result.budget.requests_by_tool ? (
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Badge>{result.budget.tool_calls} HTTP calls</Badge>
+            <Badge>{result.budget.denied_calls ?? 0} blocked</Badge>
+            <Badge>{result.budget.retries} model fallbacks</Badge>
+            {result.budget.model_input_tokens != null ? <Badge>{result.budget.model_input_tokens} input tokens</Badge> : null}
+            {result.budget.model_output_tokens != null ? <Badge>{result.budget.model_output_tokens} output tokens</Badge> : null}
+          </div>
+        ) : null}
         <div className="mt-4 grid gap-2 md:grid-cols-2">
-          {result.plan.map((step, index) => (
-            <div key={step.id} className="flex gap-3 rounded-md border border-[#e1e7e4] bg-[#f8faf9] p-3">
+          {result.response.trace.map((step, index) => (
+            <div key={`${step.name}-${index}`} className="flex gap-3 rounded-md border border-[#e1e7e4] bg-[#f8faf9] p-3">
               <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-[#dff0e8] text-xs font-black text-[#176b5c]">
                 {index + 1}
               </span>
               <div className="min-w-0">
-                <div className="text-xs font-black text-ink">{step.label}</div>
-                <div className="mt-1 truncate text-[10px] font-semibold text-[#718087]">{step.skill_id || step.status}</div>
+                <div className="text-xs font-black text-ink">{step.name.replaceAll("_", " ")}</div>
+                <div className="mt-1 text-[10px] font-semibold text-[#718087]">
+                  {step.status}{step.elapsed_ms != null ? ` · ${step.elapsed_ms} ms` : ""}
+                </div>
+                {typeof step.metadata.provider === "string" ? (
+                  <div className="mt-1 break-words text-xs font-bold text-[#52616b]">
+                    {step.metadata.provider}{typeof step.metadata.model === "string" ? ` · ${step.metadata.model}` : ""}
+                  </div>
+                ) : null}
+                <p className="mt-1 break-words text-xs text-[#52616b]">{step.detail}</p>
               </div>
             </div>
           ))}

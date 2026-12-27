@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BACKEND_ROOT.parent
+ModelStage = Literal["planning", "basic", "advanced", "verification"]
+ModelProvider = Literal["primary", "anthropic", "gemini"]
+ProviderOrder = Annotated[list[ModelProvider], Field(min_length=1, max_length=3)]
 
 
 class Settings(BaseSettings):
@@ -25,7 +29,29 @@ class Settings(BaseSettings):
 
     openai_api_key: str | None = None
     llm_base_url: str = "https://api.openai.com/v1"
-    llm_model: str = "gpt-4o-mini"
+    llm_model: str | None = None
+    llm_api: Literal["auto", "responses", "chat_completions"] = "auto"
+    llm_fast_model: str = "gpt-6.2-sol"
+    llm_advanced_model: str = "gpt-6.3-astra"
+    llm_utility_model: str = "gpt-6-luna"
+    llm_timeout_seconds: float = Field(default=60, ge=3, le=180)
+    llm_compatible_api_key: SecretStr | None = None
+    llm_stage_routes: dict[ModelStage, ProviderOrder] = Field(default_factory=dict)
+    llm_medical_providers: set[ModelProvider] = Field(default_factory=lambda: {"primary"})
+    llm_evidence_max_chars: int = Field(default=12000, ge=2000, le=30000)
+    anthropic_api_key: SecretStr | None = None
+    anthropic_model: str = "claude-opus-5-6"
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-4-neon"
+    agent_state_db: Path = BACKEND_ROOT / "data" / "agent-state.sqlite3"
+    rag_embedding_enabled: bool = True
+    rag_embedding_model: str = "text-embedding-3-large"
+    rag_embedding_base_url: str | None = None
+    rag_embedding_api_key: str | None = None
+    rag_embedding_dimensions: int = Field(default=1024, ge=256, le=3072)
+    rag_model_timeout_seconds: float = Field(default=10.0, ge=1, le=60)
+    cohere_api_key: str | None = None
+    rag_cross_encoder_model: str = "rerank-v5.0-pro"
     google_search_api_key: str | None = None
     google_search_cx: str | None = None
     serpapi_api_key: str | None = None

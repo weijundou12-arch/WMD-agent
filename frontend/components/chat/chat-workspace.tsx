@@ -553,6 +553,9 @@ function AssistantAnswerBubble({
           <Badge>{response.latency_ms} ms</Badge>
         </div>
       </div>
+      {response.model_version ? (
+        <p className="mb-3 break-all text-xs text-[#687782]">{response.model_version}</p>
+      ) : null}
       <div className="whitespace-pre-wrap text-sm leading-7 text-[#263844]">{response.answer}</div>
 
       {isLatest && !answerOnly ? (

@@ -5,6 +5,7 @@ import re
 
 from app.agents.context import contextualize_question
 from app.core.config import Settings, get_settings
+from app.core.egress import source_limit
 from app.rag.retrieval import tokenize
 from app.rag.confidence import (
     calculate_evidence_confidence,
@@ -13,8 +14,8 @@ from app.rag.confidence import (
 from app.rag.retrieval import retrieve_from_web
 from app.schemas.chat import ChatRequest, ChatResponse, EvidenceItem, RouteDecision, TraceStep
 from app.search.web import WebSearchClient, no_live_web_results, planned_web_queries
-from app.services.answering import synthesize_answer
-from app.services.llm import generate_grounded_web_summary
+from app.services.grounding import Skills, extractive_answer, generate_answer, plan_queries
+from app.services.model_gateway import ModelGateway
 from app.services.store import new_trace_id
 
 
@@ -22,8 +23,12 @@ class WebSearchAgent:
     def __init__(self, client: WebSearchClient | None = None, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.client = client or WebSearchClient(self.settings)
+        self.model = ModelGateway(self.settings)
 
-    async def answer(self, request: ChatRequest, route_decision: RouteDecision) -> ChatResponse:
+    async def answer(
+        self, request: ChatRequest, route_decision: RouteDecision, *,
+        skills: Skills = None, synthesize: bool = True,
+    ) -> ChatResponse:
         started = time.perf_counter()
         contextual_question, used_context, context_summary = contextualize_question(
             request.question,
@@ -52,8 +57,15 @@ class WebSearchAgent:
             )
 
         queries = planned_web_queries(contextual_question)
+        restricted = route_decision.risk_level != "low"
         if request.retrieval_level == "basic":
             queries = queries[:1]
+        else:
+            planned = await plan_queries(
+                self.model, request, contextual_question, "web", trace, skills, restricted=restricted,
+            )
+            if planned:
+                queries = list(dict.fromkeys([*queries[:1], *planned, *queries]))[:4]
         trace.append(
             TraceStep(
                 name="planning_search_queries",
@@ -102,7 +114,7 @@ class WebSearchAgent:
             )
         )
 
-        web_top_k = min(max(len(candidates), self.settings.rag_rerank_top_k, 12), 20)
+        web_top_k = source_limit(min(max(len(candidates), self.settings.rag_rerank_top_k, 12), 20))
         evidence = retrieve_from_web(
             contextual_question,
             candidates,
@@ -144,36 +156,23 @@ class WebSearchAgent:
             score = 0.0
         if evidence and not any(item.id.startswith("web_unavailable_") for item in evidence) and score < 0.40:
             limitations.insert(0, "Search returned pages, but the source ranking judged them weakly related to the question.")
-        cross_source_verified = len(evidence) >= 2 or ranking_count >= 300
-
         trace.extend(
             [
                 TraceStep(
                     name="source_credibility_ranking",
                     status="ok",
-                    detail=f"Ranked {len(evidence)} sources by authority, recency, relevance, and commercial risk.",
-                    metadata={
-                        "authority_weight": 0.35,
-                        "recency_weight": 0.25,
-                        "relevance_weight": 0.20,
-                        "citation_density_weight": 0.10,
-                        "non_commercial_weight": 0.10,
-                    },
+                    detail=f"Ranked {len(evidence)} sources by source quality and query relevance.",
                 ),
                 TraceStep(
                     name="evidence_sentence_extraction",
                     status="ok" if evidence else "warning",
-                    detail=f"Selected {len(evidence)} ranked web evidence snippets for answer grounding and comparison.",
+                    detail=f"Selected {len(evidence)} ranked web evidence snippets for answer grounding.",
                     metadata={"returned_ranked_sources": len(evidence), "max_returned_sources": web_top_k},
                 ),
                 TraceStep(
-                    name="cross_source_verification",
-                    status="ok" if cross_source_verified else "warning",
-                    detail=(
-                        "Verified a complete structured ranking source."
-                        if ranking_count >= 300
-                        else "Compared top sources for corroboration and downgraded confidence when support was thin."
-                    ),
+                    name="source_coverage",
+                    status="ok" if len(live_evidence) >= 2 else "warning",
+                    detail=f"Retrieved {len(live_evidence)} live sources and {ranking_count} ranking rows.",
                 ),
                 TraceStep(
                     name="evidence_sufficiency_check",
@@ -181,50 +180,34 @@ class WebSearchAgent:
                     detail=f"Web evidence confidence score is {score}.",
                     metadata={"confidence_score": score, "confidence": label},
                 ),
-                TraceStep(
-                    name="cited_answer_generation",
-                    status="ok",
-                    detail="Generated answer with evidence, limitations, sources, and confidence.",
-                ),
-                TraceStep(
-                    name="gpt4_style_comparison",
-                    status="ok",
-                    detail="Added a GPT-4-style cross-check over the same ranked search evidence.",
-                    metadata={"real_llm_call": bool(self.settings.openai_api_key), "comparison_basis": "same retrieved web evidence"},
-                ),
             ]
         )
 
-        # Structured long-list answers are better rendered deterministically after extraction.
-        llm_answer = None
-        if ranking_count < 80:
-            llm_answer = await generate_grounded_web_summary(
-                request.question,
-                evidence,
-                label,
-                limitations,
-                request.language,
-                self.settings,
-                contextual_question=contextual_question if used_context else None,
+        answer, model = None, None
+        if synthesize:
+            # Keep complete ranking tables outside the claim generator's short output contract.
+            if ranking_count < 80:
+                answer, model = await generate_answer(
+                    self.model, request, contextual_question, evidence, label, limitations,
+                    "web", trace, skills, restricted=restricted,
+                )
+            if not answer:
+                if ranking_count >= 80 or not live_evidence:
+                    answer = synthesize_web_answer(
+                        request.question, evidence, label, limitations, request.language,
+                        contextual_question=contextual_question,
+                    )
+                else:
+                    answer = extractive_answer(evidence, label, limitations, request.language, medical=False)
+            trace.append(
+                TraceStep(
+                    name="cited_answer_generation", status="ok" if model else "warning",
+                    detail="Generated cited synthesis." if model else "Used deterministic evidence output.",
+                )
             )
-        answer = llm_answer or synthesize_web_answer(
-            request.question,
-            evidence,
-            label,
-            limitations,
-            request.language,
-            contextual_question=contextual_question if used_context else None,
-        )
-        answer = append_gpt4_style_web_comparison(
-            answer,
-            evidence,
-            label,
-            request.language,
-            used_real_llm=bool(llm_answer),
-        )
         latency_ms = int((time.perf_counter() - started) * 1000)
         return ChatResponse(
-            answer=answer,
+            answer=answer or "",
             confidence=label,
             confidence_score=score,
             route=route_decision.query_type,
@@ -234,7 +217,7 @@ class WebSearchAgent:
             route_decision=route_decision,
             trace=trace,
             latency_ms=latency_ms,
-            model_version=self.settings.llm_model if llm_answer else "deterministic-evidence-synthesizer-v1",
+            model_version=model or "deterministic-evidence-extractor-v2",
         )
 
     async def _extract_page_evidence(self, question: str, candidates: list[EvidenceItem]) -> list[EvidenceItem]:
@@ -372,60 +355,13 @@ def synthesize_web_answer(
     contextual_question: str | None = None,
 ) -> str:
     if not evidence:
-        return synthesize_answer(question, evidence, "insufficient", limitations, language)
+        return extractive_answer(evidence, "insufficient", limitations, language, medical=False)
     if all(item.id.startswith("web_unavailable_") for item in evidence):
         return _web_unavailable_answer(question, evidence, limitations, language)
 
     if language.lower().startswith("zh"):
         return _synthesize_web_answer_zh(question, evidence, confidence, limitations, contextual_question)
     return _synthesize_web_answer_en(question, evidence, confidence, limitations)
-
-
-def append_gpt4_style_web_comparison(
-    answer: str,
-    evidence: list[EvidenceItem],
-    confidence: str,
-    language: str,
-    used_real_llm: bool = False,
-) -> str:
-    if "GPT-4-style Comparison" in answer or "GPT-4-style 对照" in answer:
-        return answer
-    live_sources = [item for item in evidence if not item.id.startswith("web_unavailable_")]
-    if language.lower().startswith("zh"):
-        if used_real_llm:
-            comparison = (
-                "本次已使用配置的 LLM 对同一批 online 搜索证据做 grounded synthesis；"
-                "右侧来源仍是最终核验依据。"
-            )
-        elif not live_sources:
-            comparison = (
-                "如果把同一批搜索结果交给 GPT-4 类模型，由于没有可核验网页来源，合理输出也应是拒绝给实时结论。"
-            )
-        elif confidence in {"weak", "insufficient"}:
-            comparison = (
-                f"如果把右侧 {len(live_sources)} 条搜索结果交给 GPT-4 类模型，合理回答也应该保持保守："
-                "先说明来源不足或不够直接，再给出可核验线索。WMD-agent 的区别是把每条来源、rerank、质量分和证据句都放在右侧，避免把弱来源包装成确定答案。"
-            )
-        else:
-            comparison = (
-                f"如果把右侧 {len(live_sources)} 条 online 搜索结果交给 GPT-4 类模型，预期会得到相近的综合回答；"
-                "WMD-agent 额外显示来源可信度、rerank 分数和 Evidence Gate，因此可以逐条检查答案是否真的来自搜索结果。"
-            )
-        return f"{answer}\n\nGPT-4-style Comparison：{comparison}"
-
-    if used_real_llm:
-        comparison = "The configured LLM already synthesized the same ranked online evidence; the source panel remains the verification surface."
-    elif not live_sources:
-        comparison = "A GPT-4-style answer over the same empty source set should also refuse a live conclusion."
-    elif confidence in {"weak", "insufficient"}:
-        comparison = (
-            f"A GPT-4-style answer over these {len(live_sources)} search results should remain conservative and describe evidence gaps. WMD-agent exposes source quality, rerank scores, and snippets."
-        )
-    else:
-        comparison = (
-            f"A GPT-4-style answer over these {len(live_sources)} online results would likely reach a similar synthesis. WMD-agent adds source-level ranking and evidence gate transparency."
-        )
-    return f"{answer}\n\nGPT-4-style Comparison: {comparison}"
 
 
 def _synthesize_web_answer_zh(

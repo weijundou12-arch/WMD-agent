@@ -14,6 +14,7 @@ QueryType = Literal[
     "web_search",
     "hybrid",
     "safe_response",
+    "agent_research",
 ]
 RiskLevel = Literal["low", "medical_low", "medical_high_stakes"]
 ConfidenceLabel = Literal["strong", "moderate", "weak", "insufficient"]
@@ -70,7 +71,12 @@ class EvidenceItem(BaseModel):
     support_level: Literal["direct", "partial", "indirect", "background", "conflicting"] = "background"
     retrieval_score: float = Field(ge=0, le=1)
     rerank_score: float = Field(ge=0, le=1)
+    model_relevance_score: float | None = Field(default=None, ge=0, le=1)
     source_quality_score: float = Field(default=0.5, ge=0, le=1)
+    research_kind: Literal["paper", "preprint", "case_study", "documentation"] | None = None
+    provenance: Literal["arxiv_api", "official_search", "official_page", "curated_note"] | None = None
+    review_note: str | None = None
+    proposed_check: str | None = None
 
 
 class TraceStep(BaseModel):

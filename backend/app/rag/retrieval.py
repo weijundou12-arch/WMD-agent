@@ -10,6 +10,9 @@ from app.schemas.chat import EvidenceItem, Paper
 
 TOKEN_PATTERN = re.compile(r"[a-zA-Z0-9\u4e00-\u9fff\-]+")
 CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+QUERY_STOP_WORDS = frozenset(
+    "a an and are as at by does do for from how in is it of on or the to was what which with".split()
+)
 
 
 def tokenize(text: str) -> list[str]:
@@ -40,23 +43,26 @@ def retrieve_from_papers(
     top_k: int = 8,
     candidate_pool_size: int = 80,
 ) -> list[EvidenceItem]:
-    query_tokens = tokenize(question)
+    scored = score_paper_passages(question, papers)
+    return select_paper_evidence(lexical_order(scored, candidate_pool_size), top_k)
+
+
+def score_paper_passages(question: str, papers: list[Paper]) -> list[EvidenceItem]:
     corpus: list[tuple[Paper, str, str]] = []
     for paper in papers:
         combined = f"{paper.title}\n{paper.abstract}".strip()
         chunks = split_chunks(combined) or [combined]
         for index, chunk in enumerate(chunks):
             section = "Abstract" if index == 0 else f"Abstract chunk {index + 1}"
-            corpus.append((paper, section, chunk))
+            if chunk:
+                corpus.append((paper, section, chunk))
 
+    lexical_scores = _bm25_scores(question, [chunk for _, _, chunk in corpus])
     scored: list[EvidenceItem] = []
-    for paper, section, chunk in corpus:
+    for (paper, section, chunk), bm25_score in zip(corpus, lexical_scores, strict=True):
         is_demo = paper.id.startswith("demo_") or paper.source == "demo"
-        bm25_score = _lexical_similarity(query_tokens, tokenize(chunk))
-        dense_score = _dense_proxy_similarity(question, f"{paper.title} {chunk}")
-        retrieval_score = min(1.0, 0.55 * bm25_score + 0.45 * dense_score)
-        if retrieval_score <= 0:
-            retrieval_score = 0.08
+        terminology = _synonym_overlap(question, f"{paper.title} {chunk}")
+        retrieval_score = min(1.0, 0.85 * bm25_score + terminology)
         rerank_score = _rerank_score(question, paper, chunk, retrieval_score)
         scored.append(
             EvidenceItem(
@@ -70,7 +76,7 @@ def retrieve_from_papers(
                 journal=paper.journal,
                 year=paper.publication_year,
                 study_type=paper.publication_type,
-                snippet=_trim_snippet(chunk),
+                snippet=_trim_snippet(chunk, max_chars=1400),
                 section=section,
                 support_level="background" if is_demo else "direct" if rerank_score >= 0.62 else "background",
                 retrieval_score=round(retrieval_score, 3),
@@ -79,21 +85,53 @@ def retrieve_from_papers(
             )
         )
 
-    coarse_pool = sorted(scored, key=lambda item: item.retrieval_score, reverse=True)[:candidate_pool_size]
-    reranked = sorted(coarse_pool, key=lambda item: item.rerank_score, reverse=True)
+    return scored
+
+
+def lexical_order(scored: list[EvidenceItem], limit: int) -> list[EvidenceItem]:
+    coarse_pool = sorted(
+        (item for item in scored if item.retrieval_score > 0),
+        key=lambda item: item.retrieval_score,
+        reverse=True,
+    )[:limit]
+    return [
+        item for item in sorted(coarse_pool, key=lambda item: item.rerank_score, reverse=True)
+        if item.source_type == "demo" or item.retrieval_score >= 0.09 or item.rerank_score >= 0.25
+    ]
+
+
+def select_paper_evidence(ordered: list[EvidenceItem], limit: int) -> list[EvidenceItem]:
     best_by_paper: dict[str, EvidenceItem] = {}
-    for item in reranked:
+    for item in ordered:
         key = item.pmid or item.doi or item.id
         if key not in best_by_paper:
             best_by_paper[key] = item
+        if len(best_by_paper) == limit:
+            break
+    return list(best_by_paper.values())
 
-    deduped = list(best_by_paper.values())
-    relevant = [
-        item
-        for item in deduped
-        if item.source_type == "demo" or item.retrieval_score >= 0.09 or item.rerank_score >= 0.25
-    ]
-    return (relevant or deduped)[:top_k]
+
+def _bm25_scores(question: str, chunks: list[str]) -> list[float]:
+    if not chunks:
+        return []
+    query_terms = set(tokenize(question)) - QUERY_STOP_WORDS
+    documents = [Counter(tokenize(chunk)) for chunk in chunks]
+    lengths = [sum(counts.values()) for counts in documents]
+    average_length = sum(lengths) / len(documents) or 1
+    frequencies = Counter(term for counts in documents for term in query_terms & counts.keys())
+    idf = {
+        term: math.log1p((len(documents) - count + 0.5) / (count + 0.5))
+        for term, count in frequencies.items()
+    }
+    # Normalize to the maximum contribution of one occurrence per matched query term.
+    normalizer = sum(idf.values()) or 1
+    scores = []
+    for counts, length in zip(documents, lengths, strict=True):
+        length_norm = 1.2 * (0.25 + 0.75 * length / average_length)
+        raw = sum(weight * counts[term] * 2.2 / (counts[term] + length_norm)
+                  for term, weight in idf.items() if counts[term])
+        scores.append(min(1.0, raw / normalizer))
+    return scores
 
 
 def retrieve_from_web(question: str, sources: list[EvidenceItem], top_k: int = 8) -> list[EvidenceItem]:

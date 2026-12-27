@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
+from app.core.config import get_settings
+from app.harness.graph import ResearchWorkflows
 from app.harness.registry import skill_registry
 from app.harness.runtime import HarnessRuntime
+from app.rag.evaluation import RetrievalReport, report_path
 from app.rag.retrieval import paper_to_chunks
 from app.schemas.chat import (
     ChatRequest,
@@ -16,17 +19,29 @@ from app.schemas.chat import (
     PubMedSearchRequest,
     WebSearchRequest,
 )
-from app.schemas.harness import HarnessRun, HarnessRunRequest, WikiGenerateRequest, WikiPage
+from app.schemas.harness import (
+    HarnessRun,
+    HarnessRunRequest,
+    WikiGenerateRequest,
+    WikiPage,
+    WikiVersion,
+    WorkflowJob,
+    WorkflowReview,
+    WorkflowSummary,
+)
 from app.search.pubmed import LiteratureSearchClient
 from app.search.web import WebSearchClient
 from app.services.orchestrator import AgentOrchestrator
 from app.services.store import new_trace_id, store
+from app.wiki.archive import WikiArchive
 from app.wiki.service import WikiService
 
 router = APIRouter()
 orchestrator = AgentOrchestrator()
-harness_runtime = HarnessRuntime(orchestrator=orchestrator, repository=store)
-wiki_service = WikiService(store)
+state_path = get_settings().agent_state_db
+wiki_service = WikiService(store, archive=WikiArchive(state_path))
+harness_runtime = HarnessRuntime(orchestrator=orchestrator, repository=store, wiki_service=wiki_service)
+workflows = ResearchWorkflows(state_path, harness_runtime)
 literature_client = LiteratureSearchClient()
 web_client = WebSearchClient()
 
@@ -34,6 +49,19 @@ web_client = WebSearchClient()
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "wmd-agent-backend"}
+
+
+@router.get("/runtime/models")
+async def model_routes() -> dict:
+    ranker = orchestrator.medical_pipeline.ranker
+    settings = get_settings()
+    return {
+        **orchestrator.model.describe_routes(),
+        "retrieval": {
+            "embedding": {"model": settings.rag_embedding_model, "configured": ranker.embedding_configured},
+            "reranking": {"model": settings.rag_cross_encoder_model, "configured": ranker.reranker_configured},
+        },
+    }
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -104,6 +132,8 @@ async def run_harness(request: HarnessRunRequest) -> HarnessRun:
         return await harness_runtime.run(request)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Research exceeded the workflow runtime limit") from exc
 
 
 @router.get("/harness/runs")
@@ -119,9 +149,50 @@ async def get_harness_run(run_id: str) -> HarnessRun:
     return run
 
 
+@router.post("/workflows", response_model=WorkflowJob, status_code=202)
+async def start_workflow(request: HarnessRunRequest) -> WorkflowJob:
+    try:
+        return await workflows.create(request)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Unknown task or skill") from exc
+
+
+@router.get("/workflows", response_model=list[WorkflowSummary])
+async def list_workflows() -> list[WorkflowSummary]:
+    return await workflows.list()
+
+
+@router.get("/workflows/{job_id}", response_model=WorkflowJob)
+async def get_workflow(job_id: str) -> WorkflowJob:
+    try:
+        return await workflows.get(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+
+
+@router.post("/workflows/{job_id}/continue", response_model=WorkflowJob, status_code=202)
+async def continue_workflow(job_id: str) -> WorkflowJob:
+    try:
+        return await workflows.continue_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/workflows/{job_id}/review", response_model=WorkflowJob)
+async def review_workflow(job_id: str, review: WorkflowReview) -> WorkflowJob:
+    try:
+        return await workflows.review(job_id, review)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/wiki/pages")
-async def list_wiki_pages():
-    return {"results": store.list_wiki_pages()}
+def list_wiki_pages():
+    return {"results": wiki_service.list()}
 
 
 @router.post("/wiki/pages/generate", response_model=WikiPage)
@@ -130,22 +201,35 @@ async def generate_wiki_page(request: WikiGenerateRequest) -> WikiPage:
         run = await harness_runtime.run(request)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Research exceeded the workflow runtime limit") from exc
     if not run.wiki_page:
         raise HTTPException(status_code=422, detail="The selected task did not create a wiki page")
     return run.wiki_page
 
 
 @router.get("/wiki/pages/{slug}", response_model=WikiPage)
-async def get_wiki_page(slug: str) -> WikiPage:
-    page = store.get_wiki_page(slug)
+def get_wiki_page(slug: str, version: int | None = Query(default=None, ge=1)) -> WikiPage:
+    page = wiki_service.get(slug, version)
     if not page:
         raise HTTPException(status_code=404, detail="Wiki page not found")
     return page
 
 
+@router.get("/wiki/pages/{slug}/versions", response_model=list[WikiVersion])
+def list_wiki_versions(slug: str) -> list[WikiVersion]:
+    versions = wiki_service.versions(slug)
+    if not versions:
+        raise HTTPException(status_code=404, detail="Wiki page not found")
+    return versions
+
+
 @router.post("/wiki/pages/{slug}/publish", response_model=WikiPage)
-async def publish_wiki_page(slug: str) -> WikiPage:
-    page = wiki_service.set_status(slug, "published")
+def publish_wiki_page(slug: str, version: int | None = Query(default=None, ge=1)) -> WikiPage:
+    try:
+        page = wiki_service.set_status(slug, "published", version)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not page:
         raise HTTPException(status_code=404, detail="Wiki page not found")
     return page
@@ -189,6 +273,15 @@ async def get_trace(run_id: str):
 @router.get("/eval/runs")
 async def list_eval_runs():
     return {"results": store.list_eval_runs()}
+
+
+@router.get("/eval/retrieval", response_model=RetrievalReport | None)
+def get_retrieval_evaluation() -> RetrievalReport | None:
+    try:
+        data = report_path(get_settings()).read_bytes()
+    except FileNotFoundError:
+        return None
+    return RetrievalReport.model_validate_json(data)
 
 
 @router.post("/eval/run", response_model=EvalRun)

@@ -10,12 +10,28 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.core.config import Settings, get_settings
+from app.core.egress import outbound_client
 from app.schemas.chat import EvidenceItem
 
 
 class WebSearchClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+
+    async def search_index(self, query: str, max_results: int = 12) -> list[EvidenceItem]:
+        """Search the configured index without demo data, cached profiles or encyclopedia fallback."""
+        provider = self.settings.search_provider.lower()
+        for name in self._provider_order(provider) if provider != "html" else []:
+            try:
+                results = await self._search_provider(name, query, max_results)
+            except (httpx.HTTPError, ValueError):
+                continue
+            if results:
+                return results[:max_results]
+        try:
+            return await self._search_duckduckgo(query, max_results)
+        except (httpx.HTTPError, ValueError):
+            return []
 
     async def search(self, query: str, max_results: int = 8) -> list[EvidenceItem]:
         if self.settings.demo_mode:
@@ -123,7 +139,8 @@ class WebSearchClient:
         return providers
 
     async def fetch_page_text(self, url: str) -> str:
-        async with httpx.AsyncClient(
+        async with outbound_client(
+            "web",
             timeout=self.settings.request_timeout_seconds,
             follow_redirects=True,
             headers=_wiki_headers(),
@@ -139,7 +156,7 @@ class WebSearchClient:
     async def _search_brave(self, query: str, max_results: int) -> list[EvidenceItem]:
         headers = {"X-Subscription-Token": self.settings.brave_search_api_key or ""}
         params = {"q": query, "count": max_results, "result_filter": "web"}
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.get(
                 "https://api.search.brave.com/res/v1/web/search",
                 headers=headers,
@@ -165,7 +182,7 @@ class WebSearchClient:
             "q": query,
             "num": min(max_results, 10),
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.get("https://www.googleapis.com/customsearch/v1", params=params)
             response.raise_for_status()
         payload = response.json()
@@ -187,7 +204,7 @@ class WebSearchClient:
             "api_key": self.settings.serpapi_api_key,
             "num": max_results,
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.get("https://serpapi.com/search.json", params=params)
             response.raise_for_status()
         payload = response.json()
@@ -227,7 +244,7 @@ class WebSearchClient:
             "include_answer": False,
             "include_raw_content": True,
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.post("https://api.tavily.com/search", json=body)
             response.raise_for_status()
         payload = response.json()
@@ -253,7 +270,7 @@ class WebSearchClient:
             "type": "auto",
             "contents": {"text": {"maxCharacters": 1800}},
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
             response = await client.post("https://api.exa.ai/search", headers=headers, json=body)
             response.raise_for_status()
         payload = response.json()
@@ -276,7 +293,7 @@ class WebSearchClient:
             )
         }
         params = {"q": query}
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds, headers=headers) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds, headers=headers) as client:
             response = await client.get("https://html.duckduckgo.com/html/", params=params)
             response.raise_for_status()
 
@@ -309,7 +326,7 @@ class WebSearchClient:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
             )
         }
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds, headers=headers, follow_redirects=True) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds, headers=headers, follow_redirects=True) as client:
             response = await client.get(
                 "https://www.bing.com/search",
                 params={"q": query, "count": max_results, "setlang": "en-US"},
@@ -345,7 +362,8 @@ class WebSearchClient:
 
         hosts = ["zh.wikipedia.org", "en.wikipedia.org"] if _contains_cjk(search_query) else ["en.wikipedia.org"]
         results: list[EvidenceItem] = []
-        async with httpx.AsyncClient(
+        async with outbound_client(
+            "web",
             timeout=self.settings.request_timeout_seconds,
             follow_redirects=True,
             headers=_wiki_headers(),
@@ -399,7 +417,7 @@ class WebSearchClient:
 
         url = "https://xuanxiao.org/rankings/qs/world-university-rankings?perPage=300"
         try:
-            async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+            async with outbound_client("web", timeout=self.settings.request_timeout_seconds) as client:
                 response = await client.get(url)
                 response.raise_for_status()
         except Exception:
@@ -439,7 +457,8 @@ class WebSearchClient:
             "https://www.fau.eu/university/universitys-profile/facts-and-figures/",
         ]
         items: list[EvidenceItem] = []
-        async with httpx.AsyncClient(
+        async with outbound_client(
+            "web",
             timeout=self.settings.request_timeout_seconds,
             follow_redirects=True,
             headers=_wiki_headers(),
@@ -488,7 +507,7 @@ class WebSearchClient:
             "https://voy-de.zendesk.com/hc/de/articles/34640095806354-Preise-f%C3%BCr-Mounjaro-und-Wegovy",
         ]
         items: list[EvidenceItem] = []
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
             for rank, url in enumerate(urls, start=1):
                 try:
                     response = await client.get(url)
@@ -542,7 +561,7 @@ class WebSearchClient:
             ("https://en.wikipedia.org/wiki/Technische_Hochschule_N%C3%BCrnberg", "Open encyclopedia profile"),
         ]
         items: list[EvidenceItem] = []
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
             for rank, (url, section) in enumerate(sources, start=1):
                 try:
                     response = await client.get(url)
@@ -584,7 +603,7 @@ class WebSearchClient:
         if not profile:
             return []
         items: list[EvidenceItem] = []
-        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
+        async with outbound_client("web", timeout=self.settings.request_timeout_seconds, follow_redirects=True) as client:
             for rank, source in enumerate(profile["sources"], start=1):
                 url = source["url"]
                 try:
@@ -636,7 +655,8 @@ class WebSearchClient:
         if len(items) >= max_results:
             return items[:max_results]
         seen_titles: set[str] = set()
-        async with httpx.AsyncClient(
+        async with outbound_client(
+            "web",
             timeout=self.settings.request_timeout_seconds,
             follow_redirects=True,
             headers=_wiki_headers(),

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -15,12 +16,12 @@ import {
 import { EvidenceCard } from "@/components/evidence/evidence-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { generateWikiPage, listWikiPages, publishWikiPage } from "@/lib/api";
+import { generateWikiPage, getWikiVersion, listWikiPages, listWikiVersions, publishWikiPage } from "@/lib/api";
 import type { HarnessPolicy, WikiPage } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const wikiPolicy: HarnessPolicy = {
-  max_tool_calls: 18,
+  max_tool_calls: 36,
   max_sources: 12,
   max_retries: 3,
   max_runtime_seconds: 180,
@@ -36,25 +37,41 @@ export default function WikiPageView() {
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [generatedPage, setGeneratedPage] = useState<WikiPage | null>(null);
+  const [taskId, setTaskId] = useState("agent-research-wiki");
+  const [version, setVersion] = useState<number | null>(null);
   const pages = pagesQuery.data?.results || [];
 
   useEffect(() => {
     if (!selectedSlug && pages.length) setSelectedSlug(pages[0].slug);
   }, [pages, selectedSlug]);
 
-  const selectedPage = useMemo(
+  const latestPage = useMemo(
     () => generatedPage && generatedPage.slug === selectedSlug
       ? generatedPage
       : pages.find((page) => page.slug === selectedSlug) || generatedPage || pages[0],
     [generatedPage, pages, selectedSlug]
   );
+  const versionsQuery = useQuery({
+    queryKey: ["wiki-versions", latestPage?.slug],
+    queryFn: () => listWikiVersions(latestPage!.slug),
+    enabled: !!latestPage,
+  });
+  const historyQuery = useQuery({
+    queryKey: ["wiki-version", latestPage?.slug, version],
+    queryFn: () => getWikiVersion(latestPage!.slug, version!),
+    enabled: !!latestPage && version != null && version !== latestPage.version,
+  });
+  const viewingHistory = version != null && version !== latestPage?.version;
+  const selectedPage = viewingHistory ? historyQuery.data : latestPage;
 
   const generateMutation = useMutation({
     mutationFn: generateWikiPage,
     onSuccess: (page) => {
       setGeneratedPage(page);
       setSelectedSlug(page.slug);
+      setVersion(null);
       queryClient.invalidateQueries({ queryKey: ["wiki-pages"] });
+      queryClient.invalidateQueries({ queryKey: ["wiki-versions", page.slug] });
     }
   });
 
@@ -63,14 +80,15 @@ export default function WikiPageView() {
     onSuccess: (page) => {
       setGeneratedPage(page);
       queryClient.invalidateQueries({ queryKey: ["wiki-pages"] });
+      queryClient.invalidateQueries({ queryKey: ["wiki-versions", page.slug] });
     }
   });
 
-  function generate() {
-    if (question.trim().length < 2) return;
+  function generate(topic = question, task = taskId) {
+    if (topic.trim().length < 2 || generateMutation.isPending) return;
     generateMutation.mutate({
-      question: question.trim(),
-      task_id: "wiki-topic-builder",
+      question: topic.trim(),
+      task_id: task,
       selected_skill_ids: [],
       language: "zh",
       filters: { study_type: [], open_access_only: false },
@@ -112,6 +130,7 @@ export default function WikiPageView() {
                 onClick={() => {
                   setSelectedSlug(page.slug);
                   setGeneratedPage(null);
+                  setVersion(null);
                 }}
                 className={cn(
                   "focus-ring w-full rounded-md border bg-white p-4 text-left",
@@ -134,6 +153,7 @@ export default function WikiPageView() {
               </button>
             ))}
             {pagesQuery.isLoading ? <LoadingLine text="Loading wiki pages" /> : null}
+            {pagesQuery.isError ? <p className="text-sm text-[#a64131]">Wiki could not be loaded.</p> : null}
             {!pagesQuery.isLoading && !pages.length ? (
               <div className="rounded-md border border-dashed border-[#cbd6d1] bg-[#f7faf8] p-5 text-sm leading-6 text-[#687782]">
                 No pages yet. Build the first evidence topic from the composer.
@@ -148,6 +168,15 @@ export default function WikiPageView() {
               <FilePlus2 size={15} className="text-[#176b5c]" /> Build or refresh a topic
             </div>
             <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+              <select
+                aria-label="Research task"
+                value={taskId}
+                onChange={(event) => setTaskId(event.target.value)}
+                className="focus-ring h-11 min-w-0 rounded-md border border-[#ccd7d3] bg-[#fbfcfb] px-3 text-sm text-ink"
+              >
+                <option value="agent-research-wiki">Agent Engineering</option>
+                <option value="wiki-topic-builder">General Evidence</option>
+              </select>
               <input
                 value={question}
                 onChange={(event) => setQuestion(event.target.value)}
@@ -157,7 +186,7 @@ export default function WikiPageView() {
                 placeholder="Topic or evidence question..."
                 className="focus-ring h-11 min-w-0 flex-1 rounded-md border border-[#ccd7d3] bg-[#fbfcfb] px-4 text-sm text-ink placeholder:text-[#8a979d]"
               />
-              <Button onClick={generate} disabled={question.trim().length < 2 || generateMutation.isPending}>
+              <Button onClick={() => generate()} disabled={question.trim().length < 2 || generateMutation.isPending}>
                 {generateMutation.isPending ? <CircleDashed className="animate-spin" size={17} /> : <RefreshCw size={17} />}
                 {generateMutation.isPending ? "Researching" : "Generate page"}
               </Button>
@@ -169,12 +198,36 @@ export default function WikiPageView() {
             ) : null}
           </div>
 
+          {latestPage ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+              <label className="flex items-center gap-2 font-semibold text-[#52616b]">
+                Revision
+                <select
+                  value={viewingHistory ? version! : ""}
+                  onChange={(event) => setVersion(event.target.value ? Number(event.target.value) : null)}
+                  className="focus-ring rounded-md border border-[#ccd7d3] bg-white px-2 py-2 text-ink"
+                >
+                  <option value="">Latest (v{latestPage.version})</option>
+                  {versionsQuery.data?.filter((item) => item.version !== latestPage.version).map((item) => (
+                    <option key={item.version} value={item.version}>v{item.version} · {isoDate(item.updated_at)}</option>
+                  ))}
+                </select>
+              </label>
+              <Button
+                variant="secondary"
+                onClick={() => generate(latestPage.question, latestPage.task_id)}
+                disabled={generateMutation.isPending || publishMutation.isPending}
+              >
+                <RefreshCw size={16} /> Research again
+              </Button>
+            </div>
+          ) : null}
           {selectedPage ? (
             <article className="rounded-md border border-[#d5ddd8] bg-white shadow-panel">
               <div className="border-b border-[#e1e7e4] p-6">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={selectedPage.confidence === "strong" ? "strong" : "neutral"}>
-                    {selectedPage.confidence} evidence
+                    {selectedPage.confidence} {selectedPage.task_id === "agent-research-wiki" ? "coverage" : "evidence"}
                   </Badge>
                   <span className="text-xs font-bold text-[#687782]">Version {selectedPage.version}</span>
                   <span className="text-xs font-bold text-[#687782]">{isoDate(selectedPage.updated_at)}</span>
@@ -189,20 +242,21 @@ export default function WikiPageView() {
                       </span>
                     ))}
                   </div>
-                  {selectedPage.status === "draft" ? (
+                  {selectedPage.status === "draft" && !viewingHistory && selectedPage.confidence !== "insufficient" ? (
                     <Button
                       variant="secondary"
-                      onClick={() => publishMutation.mutate(selectedPage.slug)}
-                      disabled={publishMutation.isPending}
+                      onClick={() => publishMutation.mutate({ slug: selectedPage.slug, version: selectedPage.version })}
+                      disabled={publishMutation.isPending || generateMutation.isPending}
                     >
                       <CheckCircle2 size={16} /> Publish reviewed page
                     </Button>
-                  ) : (
+                  ) : selectedPage.status === "published" ? (
                     <span className="inline-flex items-center gap-2 text-xs font-black text-[#176b5c]">
                       <CheckCircle2 size={16} /> Published
                     </span>
-                  )}
+                  ) : <span className="text-xs font-bold text-[#a76a13]">Draft</span>}
                 </div>
+                {publishMutation.isError ? <p className="mt-3 text-sm text-[#a64131]">{publishMutation.error.message}</p> : null}
               </div>
 
               <div className="divide-y divide-[#e1e7e4]">
@@ -211,8 +265,12 @@ export default function WikiPageView() {
                     <h3 className="text-lg font-black text-ink">{section.heading}</h3>
                     <div className="mt-3 whitespace-pre-wrap text-[15px] leading-7 text-[#30424c]">{section.content}</div>
                     {section.citation_ids.length ? (
-                      <div className="mt-4 text-xs font-bold text-[#687782]">
-                        Evidence: {section.citation_ids.map((id) => `[${id}]`).join(" ")}
+                      <div className="mt-4 flex flex-wrap gap-3 text-xs font-bold text-[#176b5c]">
+                        {section.citation_ids.map((id) => (
+                          <a className="focus-ring underline" key={id} href={`#source-${id}`}>
+                            [{selectedPage.evidence.findIndex((item) => item.id === id) + 1}]
+                          </a>
+                        ))}
                       </div>
                     ) : null}
                   </section>
@@ -221,11 +279,31 @@ export default function WikiPageView() {
 
               <footer className="border-t border-[#e1e7e4] bg-[#f7faf8] p-4 text-xs text-[#687782]">
                 Source trace: <span className="font-mono font-bold text-ink">{selectedPage.source_trace_id}</span> · Task: {selectedPage.task_id}
+                {selectedPage.model_version ? <p className="mt-2 break-words">Synthesis: {selectedPage.model_version}</p> : null}
+                {selectedPage.research_trace?.length ? (
+                  <details className="mt-3">
+                    <summary className="focus-ring cursor-pointer font-bold text-[#176b5c]">Research trace</summary>
+                    <ol className="mt-2 grid gap-2">
+                      {selectedPage.research_trace.map((step, index) => (
+                        <li key={index}><strong>{step.name}</strong> · {step.status} · {step.detail}</li>
+                      ))}
+                    </ol>
+                  </details>
+                ) : null}
+                {selectedPage.source_workflow_id ? (
+                  <Link
+                    className="focus-ring mt-2 block w-fit font-bold text-[#176b5c] underline"
+                    href={`/workflows?job=${encodeURIComponent(selectedPage.source_workflow_id)}`}
+                  >
+                    Open research run
+                  </Link>
+                ) : null}
               </footer>
             </article>
           ) : (
             <div className="grid min-h-96 place-items-center rounded-md border border-dashed border-[#cbd6d1] bg-white text-sm text-[#687782]">
-              Select a page or generate a new evidence topic.
+              {historyQuery.isError ? "This revision could not be loaded."
+                : viewingHistory ? "Loading revision..." : "Select a page or generate a new evidence topic."}
             </div>
           )}
         </section>
@@ -234,7 +312,9 @@ export default function WikiPageView() {
           <SectionLabel icon={ExternalLink} label={`Source review (${selectedPage?.evidence.length || 0})`} />
           <div className="mt-3 grid gap-3">
             {selectedPage?.evidence.map((item, index) => (
-              <EvidenceCard key={item.id} item={item} index={index + 1} />
+              <div key={item.id} id={`source-${item.id}`} className="scroll-mt-20">
+                <EvidenceCard item={item} index={index + 1} />
+              </div>
             ))}
             {selectedPage && !selectedPage.evidence.length ? (
               <div className="rounded-md border border-[#edc6bd] bg-[#fff5f2] p-4 text-sm leading-6 text-[#934331]">

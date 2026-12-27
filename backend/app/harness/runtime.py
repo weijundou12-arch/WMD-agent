@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from time import perf_counter
 from typing import Protocol
 
+from app.core.egress import OutboundLedger, ToolCategory, outbound_scope
 from app.harness.registry import SkillRegistry, skill_registry
-from app.schemas.chat import ChatRequest, ChatResponse, TraceStep
+from app.schemas.chat import AgentMode, ChatRequest, ChatResponse, TraceStep
 from app.schemas.harness import (
     HarnessBudgetUsage,
     HarnessGuardrailResult,
@@ -12,13 +14,19 @@ from app.schemas.harness import (
     HarnessRun,
     HarnessRunRequest,
 )
+from app.services.grounding import Skills, is_citable
 from app.services.orchestrator import AgentOrchestrator
 from app.services.store import InMemoryStore, new_trace_id, store
 from app.wiki.service import WikiService
 
 
 class OrchestratorProtocol(Protocol):
-    async def run(self, request: ChatRequest, *, mode_override=None) -> ChatResponse: ...
+    async def run(
+        self, request: ChatRequest, *, mode_override: AgentMode | None = None,
+        skills: Skills = None,
+    ) -> ChatResponse: ...
+
+    async def research(self, request: ChatRequest, *, skills: Skills = None) -> ChatResponse: ...
 
 
 class HarnessRuntime:
@@ -30,13 +38,14 @@ class HarnessRuntime:
         orchestrator: OrchestratorProtocol | None = None,
         registry: SkillRegistry | None = None,
         repository: InMemoryStore | None = None,
+        wiki_service: WikiService | None = None,
     ) -> None:
         self.orchestrator = orchestrator or AgentOrchestrator()
         self.registry = registry or skill_registry
         self.repository = repository or store
-        self.wiki_service = WikiService(self.repository)
+        self.wiki_service = wiki_service or WikiService(self.repository)
 
-    async def run(self, request: HarnessRunRequest) -> HarnessRun:
+    async def run(self, request: HarnessRunRequest, *, persist: bool = True) -> HarnessRun:
         task = self.registry.get_task(request.task_id)
         if not task:
             raise KeyError(f"Unknown task template: {request.task_id}")
@@ -55,22 +64,33 @@ class HarnessRuntime:
             filters=request.filters,
             conversation_history=request.conversation_history,
         )
-        response = await self.orchestrator.run(
-            chat_request,
-            mode_override=task.default_mode,
-        )
+        engineering = task.research_profile == "agent_engineering"
+        ledger = self._outbound_budget(request, chat_request, engineering=engineering)
+        with outbound_scope(ledger):
+            async with asyncio.timeout(request.policy.max_runtime_seconds):
+                if engineering:
+                    response = await self.orchestrator.research(chat_request, skills=activated_skills)
+                else:
+                    response = await self.orchestrator.run(
+                        chat_request, mode_override=task.default_mode, skills=activated_skills,
+                    )
 
         elapsed_ms = int((perf_counter() - started) * 1000)
         guardrails = _evaluate_guardrails(request, response)
-        tool_calls = _estimate_tool_calls(response)
         budget = HarnessBudgetUsage(
-            tool_calls=tool_calls,
+            tool_calls=ledger.request_count,
             sources=len(response.evidence),
-            retries=_estimate_retries(response),
+            retries=ledger.retries,
             elapsed_ms=elapsed_ms,
             estimated_tokens=_estimate_tokens(request.question, response),
+            denied_calls=sum(ledger.denied.values()),
+            requests_by_tool=dict(ledger.sent),
+            model_input_tokens=_observed_tokens(response, "input_tokens", "prompt_tokens"),
+            model_output_tokens=_observed_tokens(response, "output_tokens", "completion_tokens"),
         )
         guardrails.extend(_evaluate_budget(request, budget))
+        blocked = any(item.status == "blocked" for item in guardrails)
+        warned = any(item.status == "warning" for item in guardrails)
 
         publish_to_wiki = (
             request.publish_to_wiki
@@ -78,19 +98,17 @@ class HarnessRuntime:
             else task.publish_to_wiki
         )
         wiki_page = None
-        if publish_to_wiki:
-            wiki_page = self.wiki_service.publish(
+        if publish_to_wiki and (persist or not blocked and response.confidence != "insufficient"):
+            wiki_page = self.wiki_service.build_page(
                 question=request.question,
                 response=response,
                 task=task,
                 skill_ids=skill_ids,
+                review_required=engineering or request.policy.human_review_for_write or blocked or not persist,
             )
-            if request.policy.human_review_for_write:
-                wiki_page = wiki_page.model_copy(update={"status": "draft"})
-                self.repository.add_wiki_page(wiki_page)
+            if persist:
+                wiki_page = await asyncio.to_thread(self.wiki_service.save, wiki_page)
 
-        blocked = any(item.status == "blocked" for item in guardrails)
-        warned = any(item.status == "warning" for item in guardrails)
         if response.confidence == "insufficient" or blocked:
             status = "insufficient"
         elif warned or (wiki_page and wiki_page.status == "draft"):
@@ -116,6 +134,17 @@ class HarnessRuntime:
                     ),
                     *response.trace,
                     TraceStep(
+                        name="outbound_policy",
+                        status="warning" if budget.denied_calls else "ok",
+                        detail=f"Dispatched {budget.tool_calls} HTTP requests. Blocked {budget.denied_calls}.",
+                        metadata={
+                            "allowed_tools": sorted(ledger.allowed),
+                            "requests": dict(ledger.sent), "denied_by_reason": dict(ledger.denied),
+                            "http_statuses": dict(ledger.responses), "request_limit": ledger.request_limit,
+                            "model_retry_limit": ledger.retry_limit, "model_reserve": ledger.model_reserve,
+                        },
+                    ),
+                    TraceStep(
                         name="harness guardrails",
                         status="warning" if warned or blocked else "ok",
                         detail="; ".join(item.detail for item in guardrails),
@@ -125,8 +154,12 @@ class HarnessRuntime:
                         name="knowledge artifact",
                         status="ok" if wiki_page else "skipped",
                         detail=(
-                            f"Created wiki page '{wiki_page.slug}' version {wiki_page.version}."
+                            f"Saved wiki page '{wiki_page.slug}' version {wiki_page.version}."
+                            if wiki_page and persist
+                            else f"Prepared a review snapshot for '{wiki_page.slug}'."
                             if wiki_page
+                            else "Evidence guardrails prevented a Wiki candidate."
+                            if publish_to_wiki
                             else "This task did not request a wiki artifact."
                         ),
                         metadata={"wiki_slug": wiki_page.slug if wiki_page else None},
@@ -146,13 +179,39 @@ class HarnessRuntime:
             response=response,
             wiki_page=wiki_page,
             metadata={
-                "harness_version": "wmd-harness-v1",
+                "harness_version": "wmd-harness-v3",
                 "execution_model": "task-template-with-progressive-skills",
-                "framework_adapters": ["OpenAI Agents SDK", "LangGraph", "MCP"],
             },
         )
-        self.repository.add_run(response)
-        return self.repository.add_harness_run(run)
+        if persist:
+            self.repository.add_run(response)
+            self.repository.add_harness_run(run)
+        return run
+
+    def _outbound_budget(
+        self, request: HarnessRunRequest, chat_request: ChatRequest, *, engineering: bool = False,
+    ) -> OutboundLedger:
+        policy = request.policy
+        allowed: set[ToolCategory] = {"model"}
+        if engineering:
+            allowed.add("literature")
+        if chat_request.mode != "web_search":
+            allowed.update({"literature", "ranking"})
+        if chat_request.mode == "web_search" or (
+            chat_request.mode != "medical_rag" and policy.allow_web_fallback
+        ):
+            allowed.add("web")
+        if policy.allowed_tools is not None:
+            allowed.intersection_update(policy.allowed_tools)
+        reserve = 0
+        if "model" in allowed and isinstance(self.orchestrator, AgentOrchestrator):
+            stage = chat_request.retrieval_level
+            if self.orchestrator.model.available(stage, medical=chat_request.mode == "medical_rag"):
+                reserve = min(3, policy.max_tool_calls // 3)
+        return OutboundLedger(
+            allowed=frozenset(allowed), request_limit=policy.max_tool_calls,
+            retry_limit=policy.max_retries, source_limit=policy.max_sources, model_reserve=reserve,
+        )
 
 
 def _build_plan(labels: list[str], skill_ids: list[str]) -> list[HarnessPlanStep]:
@@ -198,7 +257,8 @@ def _evaluate_guardrails(
     response: ChatResponse,
 ) -> list[HarnessGuardrailResult]:
     results: list[HarnessGuardrailResult] = []
-    if request.policy.require_citations and not response.evidence:
+    source_count = sum(is_citable(item) for item in response.evidence)
+    if request.policy.require_citations and not source_count:
         results.append(
             HarnessGuardrailResult(
                 name="citation coverage",
@@ -206,12 +266,12 @@ def _evaluate_guardrails(
                 detail="Citations are required, but no verifiable evidence was returned.",
             )
         )
-    elif len(response.evidence) < 2:
+    elif source_count < 2:
         results.append(
             HarnessGuardrailResult(
                 name="citation coverage",
                 status="warning",
-                detail="Only one source supports this run; independent corroboration is limited.",
+                detail=f"Retrieved {source_count} citable sources; independent corroboration is limited.",
             )
         )
     else:
@@ -219,7 +279,7 @@ def _evaluate_guardrails(
             HarnessGuardrailResult(
                 name="citation coverage",
                 status="passed",
-                detail=f"The answer is grounded in {len(response.evidence)} evidence items.",
+                detail=f"Retrieved {source_count} citable evidence items.",
             )
         )
 
@@ -238,7 +298,7 @@ def _evaluate_guardrails(
         results.append(
             HarnessGuardrailResult(
                 name="evidence confidence gate",
-                status="warning" if response.evidence else "blocked",
+                status="warning" if source_count else "blocked",
                 detail=(
                     f"Evidence score {response.confidence_score:.2f} is below the "
                     f"{request.policy.minimum_confidence:.2f} threshold."
@@ -255,8 +315,14 @@ def _evaluate_budget(
     checks = [
         (
             "tool budget",
-            budget.tool_calls <= request.policy.max_tool_calls,
-            f"Used {budget.tool_calls}/{request.policy.max_tool_calls} estimated tool calls.",
+            budget.denied_calls == 0,
+            f"Dispatched {budget.tool_calls}/{request.policy.max_tool_calls} requests and blocked "
+            f"{budget.denied_calls} by policy.",
+        ),
+        (
+            "model fallback budget",
+            budget.retries <= request.policy.max_retries,
+            f"Dispatched {budget.retries}/{request.policy.max_retries} model fallback attempts.",
         ),
         (
             "source budget",
@@ -279,14 +345,16 @@ def _evaluate_budget(
     ]
 
 
-def _estimate_tool_calls(response: ChatResponse) -> int:
-    tool_terms = ("search", "retriev", "extract", "rerank", "fetch", "query")
-    return sum(any(term in step.name.lower() for term in tool_terms) for step in response.trace)
-
-
-def _estimate_retries(response: ChatResponse) -> int:
-    retry_terms = ("retry", "fallback", "rewrite")
-    return sum(any(term in step.name.lower() for term in retry_terms) for step in response.trace)
+def _observed_tokens(response: ChatResponse, *keys: str) -> int | None:
+    counts = []
+    for step in response.trace:
+        if not step.name.startswith("model_"):
+            continue
+        usage = step.metadata.get("usage") or {}
+        count = next((usage[key] for key in keys if type(usage.get(key)) is int), None)
+        if count is not None:
+            counts.append(count)
+    return sum(counts) if counts else None
 
 
 def _estimate_tokens(question: str, response: ChatResponse) -> int:

@@ -1,18 +1,21 @@
 # WMD-agent
 
-> Web & Medical Discovery Agent: an evidence-first QA workspace for live web research and medical literature retrieval.
+> Web & Medical Discovery Agent: an evidence-first workspace for live web search, medical literature RAG, and agent engineering research.
 
 [![Next.js](https://img.shields.io/badge/Next.js-15-111111?logo=nextdotjs)](https://nextjs.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-05998b?logo=fastapi)](https://fastapi.tiangolo.com/)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
-WMD-agent 不是一个只依赖模型记忆的聊天框。它将系统拆成两条相互独立、但可以在 Hybrid 模式中组合的证据链：
+[快速开始](#快速开始) · [Agent 研究 Wiki](#agent-工程研究-wiki) · [评估](docs/evaluation.md) · [Docker 部署](#docker-compose)
 
-- **Web Search Agent**：面向价格、政策、新闻、院校、旅行和其他动态问题，执行在线搜索、页面抽取、来源排序、交叉验证，再由模型生成带引用的回答。
-- **Medical RAG Agent**：面向医学证据问题，只允许 PubMed / Europe PMC 文献进入医学结论，并通过多轮召回、重排和 Evidence Gate 控制回答强度。
+| 工作区 | 证据来源 | 产物 |
+| --- | --- | --- |
+| **Web Search** `/web-search` | 在线搜索索引与可读网页 | 动态问答、引用与来源卡片 |
+| **Medical RAG** `/medical-rag` | PubMed / Europe PMC 论文摘要与元数据 | 经过多轮重排和 Evidence Gate 的医学回答 |
+| **Agent Engineering Research** `/wiki` | arXiv、官方工程文章与文档 | 可审阅的研究简报、待验证实验与 Wiki 版本 |
 
-在两条证据链之上，项目现在增加了一个框架无关的 **Agent Harness**：任务模板负责定义目标，`SKILL.md` 负责按需加载专业流程，Harness 负责预算、guardrail、trace 和人工确认，最终可将研究运行沉淀成版本化的 **LLM Wiki** 页面。
+Web 与 Medical 可以通过 Hybrid 组合，但网页不会进入医学结论。Agent 工程研究使用独立流程，不写入医学索引。三者共用 **Agent Harness**：任务模板定义目标，`SKILL.md` 按需加载，Harness 记录工具预算、执行轨迹与人工审批。
 
 核心原则只有一句：**先找证据，再判断证据是否足够，最后回答。**
 
@@ -27,8 +30,8 @@ WMD-agent 不是一个只依赖模型记忆的聊天框。它将系统拆成两�
 - 回答与证据分栏：中间区域只呈现面向用户的最终回答，右侧集中展示 PMID、DOI、期刊、研究类型、snippet 和分数。
 - 新开页面默认创建空白会话；历史会话保存在浏览器本地，可从 History 页面恢复。
 - 支持 Google Custom Search、SerpAPI、Tavily、Brave Search、Exa，以及不稳定的无密钥 HTML fallback。
-- 支持 OpenAI-compatible `chat/completions` 接口进行基于证据的 Web 答案综合。
-- 内置 5 个研究任务模板和 8 个可移植 Skill，采用渐进披露而不是把所有指令塞进系统提示词。
+- Web、Medical 和 Hybrid 共用结构化模型网关。每条生成结论附带可回查的原文引句，医学和 Advanced 模式追加独立模型复核。
+- 内置 6 个研究任务模板和 9 个可移植 Skill，按任务加载指令。
 - Agent Harness 统一记录任务计划、激活技能、工具预算、引用检查、置信度门槛和 Wiki 产物。
 - LLM Wiki 从真实研究 run 生成草稿，保留来源 trace、证据卡片、版本号和人工发布步骤。
 
@@ -43,6 +46,9 @@ flowchart LR
     TH --> TS["Task Templates"]
     TH --> SK["Progressive Skills"]
     TH --> R
+    TH --> AR["Agent Engineering Research"]
+    AR --> AS["arXiv + First-party Engineering Sources"]
+    AS --> AB["Cited Brief + Proposed Experiments"]
 
     R --> W["Web Search Agent"]
     R --> M["Medical RAG Agent"]
@@ -69,6 +75,7 @@ flowchart LR
     EV --> UI
     TH --> GU["Budgets + Guardrails"]
     EV --> WK["Versioned Evidence Wiki"]
+    AB --> WK
     WK --> UI
 
     API -. deployment services .-> PG["PostgreSQL"]
@@ -77,7 +84,7 @@ flowchart LR
     API -. deployment services .-> S3["MinIO"]
 ```
 
-> PostgreSQL、Qdrant、Redis 和 MinIO 已包含在部署骨架中。当前 MVP 的问答运行记录仍使用内存存储，浏览器会话历史使用 `localStorage`；真实向量索引、账户级持久化和全文对象存储见下方 Roadmap。
+> 普通问答运行记录仍使用内存存储，浏览器会话历史使用 `localStorage`。可恢复工作流、审批状态和 Wiki 修订使用 SQLite 持久化。PostgreSQL、Qdrant、Redis 和 MinIO 已包含在部署骨架中，尚未作为默认存储路径。
 
 ## 两条 Agent 流程
 
@@ -113,8 +120,9 @@ Medical Question
   -> Medical Concept Expansion
   -> PubMed / Europe PMC Search
   -> Authoritative Source Audit
-  -> BM25-like + Dense-proxy Coarse Recall
-  -> Metadata-aware Fine Ranking
+  -> BM25 + Biomedical Terminology Matching
+  -> Optional Dense Embeddings + Reciprocal Rank Fusion
+  -> Optional Cross-Encoder Reranking
   -> Top-K Evidence Selection
   -> Weighted Evidence Gate
   -> Cited Final Answer or Conservative Refusal
@@ -126,24 +134,52 @@ Basic 与 Advanced 的区别：
 | --- | --- | --- |
 | Query | 单条医学概念 query | Multi-query rewrite，最多 3 轮 |
 | 召回 | 单轮粗召回 | 扩展召回池并逐轮去重 |
-| 排序 | lexical / dense proxy 综合分 | metadata-aware rerank + Top-K |
+| 排序 | BM25、术语匹配与规则重排 | BM25 和 dense 召回 + RRF 融合 + 可选模型重排 |
 | 证据判断 | 单轮 Evidence Gate | 每轮 Gate，低于门槛继续召回 |
 | 失败行为 | 保守回答或证据不足 | 三轮后仍不足则拒绝强结论 |
 | 来源 | PubMed / Europe PMC | PubMed / Europe PMC |
 
-Pure Medical RAG 不会把普通网页混入医学证据。需要论文证据与最新网页信息共同回答时，请使用 `/chat` 的 Hybrid 模式。
+Medical RAG 的医学结论只使用 PubMed / Europe PMC 文献。Hybrid 并发执行文献和网页检索。医学问题按论文证据打分和生成结论，网页证据单独保留在来源面板。
+
+Advanced 用 `text-embedding-3-large` 计算语义向量，并用 RRF 融合词法和向量排名。配置 `COHERE_API_KEY` 后，`rerank-v5.0-pro` 对去重后的候选重排。证据卡单独显示模型相关性分数，引用审核与医学证据门控保留原有规则。每个模型阶段有独立时限。无凭据、超时或返回格式错误时，会保留可用的排序并在 trace 标记回退。
+
+向量阶段可使用独立的 `RAG_EMBEDDING_BASE_URL` 和 `RAG_EMBEDDING_API_KEY`。启用外部检索模型时，该供应商会收到检索问题与论文片段。模型与融合方法见 [OpenAI Embeddings](https://developers.openai.com/api/docs/guides/embeddings)、[Cohere Rerank](https://docs.cohere.com/v2/docs/rerank) 和 [RRF](https://learn.microsoft.com/en-us/azure/search/hybrid-search-ranking)。
+
+### 模型与引文校验
+
+| 阶段 | OpenAI 默认模型 |
+| --- | --- |
+| Advanced 查询规划与引用复核 | `gpt-6-luna` |
+| Basic 回答 | `gpt-6.2-sol` |
+| Advanced 回答 | `gpt-6.3-astra`，API 不可用或响应不完整时可回退到 `gpt-6.2-sol` |
+
+模型网关按规划、普通回答、深度回答和引文复核四阶段选择供应商。默认使用 OpenAI Responses，也支持原生 Claude Messages、Gemini Interactions 和兼容 JSON 模式的 Chat Completions。使用 OpenAI Responses 和 Gemini Interactions 时启用 `store: false`。每条路线的运营方决定允许的供应商和尝试顺序，模型没有选取网关权限。Medical RAG 和识别为医学的问题再应用一层供应商白名单。
+
+模型输出在服务端统一通过 JSON Schema 合约及引文校验。引文复核接收有编号的共享证据，避免同一片段在多个结论中重复传输。网络失败或限流可以触发已明确列出的备用模型。模型拒绝或政策阻断会结束这一阶段。没有通过验证的答案时，系统提供可核验的证据摘录。
+
+示例后端环境配置：
+
+```dotenv
+LLM_STAGE_ROUTES='{"planning":["gemini","primary"],"advanced":["anthropic","primary"],"verification":["primary"]}'
+LLM_MEDICAL_PROVIDERS='["primary"]'
+```
+
+`primary` 代表现有 OpenAI 或兼容端点配置。示例中，Claude 和 Gemini 仅作为通用任务的候选。部署者可以在审查数据处理要求后为医学任务明确添加供应商。嵌入和重排仍由各自的开关与密钥选择。设置页显示阶段优先级、配置状态和医学路由权限。
+
+协议见 [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)、[Claude Structured Outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) 和 [Gemini Interactions](https://aistudio.google.com/docs/interactions-overview)。
 
 ## Agent Harness、Skills 与 LLM Wiki
 
-Harness 不是第三套检索系统，而是 Web Search 与 Medical RAG 之上的执行层：
+Harness 是 Web Search、Medical RAG 和 Agent Engineering Research 共用的执行层：
 
 ```text
 Task Template
   -> Discover skill name + description
   -> Activate only selected SKILL.md instructions
   -> Build an explicit execution plan
-  -> Run Web / Medical / Hybrid evidence pipeline
-  -> Enforce citation, confidence, source, tool, and runtime budgets
+  -> Run the task's isolated evidence pipeline
+  -> Enforce request budgets and tool policy before dispatch
+  -> Validate citations and evidence strength
   -> Persist trace and review state
   -> Create a versioned Wiki draft when requested
 ```
@@ -152,6 +188,7 @@ Task Template
 
 | Task | Route | Main deliverable |
 | --- | --- | --- |
+| Agent Engineering Research | arXiv + 一手工程来源 | 论文、工业案例、待验证实验与可追溯 Wiki |
 | Deep Research Brief | Hybrid | 多来源研究简报与 Wiki 草稿 |
 | Systematic Literature Map | Medical RAG | 研究类型、结局与证据缺口地图 |
 | Clinical Evidence Brief | Medical RAG | 严格门控的临床证据摘要 |
@@ -160,11 +197,28 @@ Task Template
 
 `skills/*/SKILL.md` 遵循开放的 Agent Skills 目录约定：列表接口只返回名称和描述；任务真正激活 Skill 时才加载完整 instructions。这样既能控制上下文成本，也能让 Skill 独立版本化、审查和迁移。
 
-Harness 核心不绑定单一框架。当前直接调用项目现有执行器，同时保留以下适配边界：
+### 可恢复工作流
 
-- OpenAI Agents SDK：agents、handoffs、tool guardrails、sessions 和 tracing。
-- LangGraph：持久状态、checkpoint、interrupt/resume 和 long-running workflow。
-- MCP：将外部能力区分为 model-controlled tools、application-controlled resources 与 user-controlled prompts。
+`/workflows` 使用 LangGraph 的 SQLite 检查点。启动任务即返回任务 ID，页面轮询实际运行状态。刷新后可从 Recent runs 打开，进程中断后可从已保存的节点继续。如果中断发生在未完成的检索节点，该节点会重新执行。
+
+成功生成的 Wiki 候选会暂停等待人工审核。批准后复用已保存的答案、证据和 trace 发布 Wiki 版本。重复批准不创建新版本。拒绝或证据不足的产物保留在运行记录中，不进入 Wiki。Wiki 页面可跳回相应的研究任务。
+
+工作流使用实际 HTTP 调用额度，涵盖检索、相关性模型、LLM 和重定向。重试额度约束文本模型备用请求，来源上限在答案生成前生效。混合流程共享额度。可通过 `allowed_tools` 缩小任务可用工具类别。运行记录展示发送、拒绝及供应商返回的 token 用量。
+
+`AGENT_STATE_DB` 配置 SQLite 路径。本地默认 `backend/data/agent-state.sqlite3`，Docker Compose 通过挂载卷保留该文件。当前运行器适合单后端进程。检查点包含研究问题、答案与证据，和应用本身使用相同的访问边界。
+
+节点继续与人工审核的语义见 [LangGraph Persistence](https://docs.langchain.com/oss/python/langgraph/persistence) 和 [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)。
+
+### Agent 工程研究 Wiki
+
+在 [Wiki](http://localhost:3000/wiki) 选择 `Agent Engineering`，或在 [Workflows](http://localhost:3000/workflows) 选择 `Agent Engineering Research` 启动可恢复任务。论文与工业来源并行检索，单路覆盖不足时独立补搜；Wiki 分开呈现论文、工业来源、可转化为本地测试的建议和证据边界。预印本、同行评审论文、厂商案例和文档分别标记。在线结果不可用时，明确标记经整理的原始来源笔记。
+
+对同一页面执行 `Research again` 会创建新草稿版本。使用 `Revision` 查看旧版本及其独立引用，发布需要人工确认。启用模型凭据后，沿用结构化合成与独立引文验证；无凭据时显示来源笔记和真实综合器版本。Wiki 沉淀研究知识，不会训练模型或自动执行论文中的工具。见 [研究方法与验证计划](docs/agent_research.md)。
+
+本地可用以下主题复现试跑。GitHub 不包含本地 SQLite、抓取缓存或用户会话：
+
+- Agent Harness 如何做可恢复执行、上下文管理与质量门控？
+- Deep Research Agent 如何做多路检索、引用验证和质量评估？
 
 ## Evidence Gate
 
@@ -199,7 +253,7 @@ Evidence Score =
 | `/web-search` | 独立的在线 Web QA 工作区 |
 | `/medical-rag` | 独立的医学文献 RAG 工作区 |
 | `/chat` | Auto / Web / Medical / Hybrid 路由工作区 |
-| `/workflows` | Task Templates、Skill 激活、预算和 guardrail 的 Agent Harness |
+| `/workflows` | Task Templates、持久运行历史、恢复执行及人工审核 |
 | `/wiki` | 版本化 Evidence Wiki、人工审阅和证据侧栏 |
 | `/literature` | PubMed / Europe PMC 文献搜索与导入 |
 | `/evidence` | 已记录证据浏览 |
@@ -286,19 +340,29 @@ Evidence Score =
 
 ## 快速开始
 
+首次从 GitHub 运行：
+
+```bash
+git clone https://github.com/weijundou12-arch/WMD-agent.git
+cd WMD-agent
+```
+
 ### 1. 准备环境变量
 
 ```bash
 cp .env.example .env
 ```
 
-至少推荐配置一组搜索凭据和一个模型凭据：
+不配置密钥也能启动并试用 Agent 研究 Wiki。完整体验建议配置至少一个搜索供应商和一个模型供应商；无模型密钥时只展示可核验的来源笔记：
 
 ```env
 # Grounded answer synthesis
 OPENAI_API_KEY=your_key
 LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-4o-mini
+LLM_API=auto
+LLM_FAST_MODEL=gpt-6.2-sol
+LLM_ADVANCED_MODEL=gpt-6.3-astra
+LLM_UTILITY_MODEL=gpt-6-luna
 
 # Choose at least one search provider
 TAVILY_API_KEY=your_key
@@ -354,6 +418,8 @@ npm run dev
 - Web UI: [http://localhost:3000](http://localhost:3000)
 - Web Search Agent: [http://localhost:3000/web-search](http://localhost:3000/web-search)
 - Medical RAG Agent: [http://localhost:3000/medical-rag](http://localhost:3000/medical-rag)
+- Agent Research Wiki: [http://localhost:3000/wiki](http://localhost:3000/wiki)
+- 可恢复研究任务: [http://localhost:3000/workflows](http://localhost:3000/workflows)
 - API Docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 
 当前 MVP 的 Web / Medical 问答路径无需先启动 PostgreSQL 或 Qdrant；这些服务用于后续持久化和真实向量检索。
@@ -390,9 +456,21 @@ docker compose down -v
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | empty | 开启真实模型的 grounded Web summary |
+| `OPENAI_API_KEY` | empty | 开启模型规划、问答与复核 |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API 根地址 |
-| `LLM_MODEL` | `gpt-4o-mini` | 最终 Web 答案综合模型 |
+| `LLM_API` | `auto` | OpenAI 走 Responses，自定义地址走 Chat Completions，可显式指定 |
+| `LLM_MODEL` | empty | 可选的兼容配置，固定答案模型。在自定义 Chat Completions 地址上用于全部阶段 |
+| `LLM_FAST_MODEL` / `LLM_ADVANCED_MODEL` / `LLM_UTILITY_MODEL` | 见上方模型表 | 分阶段覆盖模型 |
+| `LLM_TIMEOUT_SECONDS` | `60` | 单模型阶段的总时限（含可能的回退） |
+| `LLM_STAGE_ROUTES` / `LLM_MEDICAL_PROVIDERS` | 主供应商 | 阶段供应商顺序及医学白名单 |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | 空 / `claude-opus-5-6` | Claude Messages |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | 空 / `gemini-4-neon` | Gemini Interactions |
+| `LLM_COMPATIBLE_API_KEY` | 空 | 自定义兼容端点专用凭据 |
+| `LLM_EVIDENCE_MAX_CHARS` | `12000` | 证据原文字符预算，不含问题及元数据 |
+| `RAG_EMBEDDING_MODEL` | `text-embedding-3-large` | Advanced 的 dense 召回模型 |
+| `RAG_EMBEDDING_ENABLED` | `true` | 关闭时保留词法召回 |
+| `RAG_CROSS_ENCODER_MODEL` | `rerank-v5.0-pro` | 可选的重排模型，由 `COHERE_API_KEY` 启用 |
+| `RAG_MODEL_TIMEOUT_SECONDS` | `10` | 每个检索模型调用的时限 |
 | `CORS_ORIGINS` | local frontend URLs | 允许访问后端的前端来源，逗号分隔 |
 | `SEARCH_PROVIDER` | `auto` | `auto/google/serpapi/tavily/brave/exa/html` |
 | `GOOGLE_SEARCH_API_KEY` | empty | Google Custom Search API key |
@@ -431,12 +509,20 @@ docker compose down -v
 | `GET` | `/api/tasks` | 可运行的研究任务模板 |
 | `POST` | `/api/harness/run` | 运行 Task + Skills + budgets + guardrails |
 | `GET` | `/api/harness/runs` | Harness 运行历史 |
+| `POST` | `/api/workflows` | 创建持久运行，返回 202 和任务 ID |
+| `GET` | `/api/workflows`、`/api/workflows/{job_id}` | 运行历史或运行详情 |
+| `POST` | `/api/workflows/{job_id}/continue` | 从已保存节点继续运行 |
+| `POST` | `/api/workflows/{job_id}/review` | 提交 `approve` 或 `reject` |
 | `GET` | `/api/wiki/pages` | Wiki 页面列表 |
 | `POST` | `/api/wiki/pages/generate` | 从证据研究生成 Wiki 草稿 |
+| `GET` | `/api/wiki/pages/{slug}/versions` | Wiki 修订目录 |
+| `GET` | `/api/wiki/pages/{slug}?version=2` | 读取指定版本及其证据 |
 | `POST` | `/api/wiki/pages/{slug}/publish` | 人工确认后发布 Wiki 页面 |
 | `GET` | `/api/eval/runs` | Evaluation runs |
+| `GET` | `/api/eval/retrieval` | 已保存的检索基准报告 |
 | `POST` | `/api/eval/run` | 创建一次 MVP evaluation 汇总 |
 | `GET` | `/api/health` | 健康检查 |
+| `GET` | `/api/runtime/models` | 无密钥的模型路由与检索配置状态 |
 
 ### Web Search 示例
 
@@ -500,7 +586,7 @@ curl -X POST http://localhost:8000/api/medical/ask \
   "trace_id": "run_xxx",
   "trace": ["..."],
   "latency_ms": 4200,
-  "model_version": "gpt-4o-mini"
+  "model_version": "gpt-6.2-sol"
 }
 ```
 
@@ -572,7 +658,7 @@ npm run typecheck
 npm run build
 ```
 
-当前自动化测试覆盖 Query Router、Evidence Gate、严格医学来源过滤、多轮地点上下文恢复、Skill 渐进披露、Harness fail-closed guardrail 和 Wiki 版本更新。
+本次更新通过 35 项后端测试、Ruff 检查和前端生产构建。测试覆盖严格医学来源过滤、多轮追问、工具预算、一手来源过滤、按分支补充检索与 Wiki 历史版本读取。另进行了两次在线研究主题的实跑，验证了来源标记和修订记录。本地未配置可用的模型凭据，这两次保留的是来源笔记，不计为模型综合或性能评测。
 
 ## 当前完成度
 
@@ -581,28 +667,30 @@ npm run build
 | Web 多供应商在线搜索 | Available | 正式效果依赖至少一个 API key |
 | Advanced 页面正文抽取 | Available | 抽取顶部候选页面的可读文本 |
 | 来源排序与证据卡片 | Available | authority / relevance / recency 等信号 |
-| 模型综合 Web 最终答案 | Available | 需要 `OPENAI_API_KEY`；否则确定性 fallback |
+| Web / Medical / Hybrid 模型综合 | Available | 需要 `OPENAI_API_KEY`，无凭据时提供确定性证据输出 |
 | PubMed / Europe PMC 检索 | Available | metadata + abstract 级别 |
 | 严格医学来源审计 | Available | 排除 demo / web / wiki / commercial |
 | 三轮 query rewrite + Evidence Gate | Available | Advanced Medical RAG |
 | 会话上下文与 History | Available | 浏览器本地保存，最多 80 个 session |
-| Task Templates + Agent Harness | Available | 5 个任务，预算、guardrail、trace 与 review state |
-| Agent Skills | Available | 8 个可移植 `SKILL.md`，按任务渐进激活 |
-| LLM Wiki | Available | 证据页面、稳定 slug、版本、草稿审阅与发布 |
+| Task Templates + Agent Harness | Available | 6 个任务，工具预算、执行轨迹、检查点与审批 |
+| Agent Skills | Available | 9 个可移植 `SKILL.md`，按任务激活 |
+| Agent Engineering Research | Available | arXiv 与官方工程来源分别检索、补搜与去重 |
+| LLM Wiki | Available | 草稿审阅、原始来源、历史修订与人工发布 |
 | PostgreSQL / Qdrant / Redis / MinIO | Scaffolded | Compose 已配置，尚未成为默认问答存储路径 |
-| Dense embedding / cross-encoder reranker | Planned | 当前为 lexical/dense proxy 与启发式 rerank |
+| Dense embedding / cross-encoder reranker | Available | Advanced 模式，模型凭据可按阶段配置 |
+| BEIR 检索对照 | Available | 固定论文候选池，报告真实 Recall、MRR、nDCG 与排名延迟 |
 | PMC OA 全文 RAG | Planned | 仅使用合规 OA bulk/OAI/FTP/cloud 来源 |
 | RAGAS / DeepEval | Planned | 当前 dashboard 指标是 trace-derived MVP estimates |
 | 用户登录与云端会话同步 | Planned | 当前无账号体系 |
 
 ## Roadmap
 
-1. 接入 BGE-M3 / MedCPT / SPECTER2 embedding，并在 Qdrant 建立 dense + sparse hybrid collection。
-2. 接入真实 cross-encoder 或 rerank API，将粗召回 Top 50-100 重排到 Top 5-8。
+1. 在 Qdrant 建立持久化的医学语料索引，并对比线上候选池与预索引语料的召回。
+2. 在相同模型与请求预算下对照新研究流程，分别报告答案准确率、引文精度、延迟和成本。
 3. 使用 PMC Open Access Subset 的官方 OAI/FTP/cloud 渠道导入 XML/BioC 全文。
 4. 增加 section-aware contextual chunking、研究类型识别和 entity expansion。
 5. 将 run、paper、chunk、evidence、session 持久化到 PostgreSQL / Qdrant / MinIO。
-6. 增加 LangGraph durable checkpoint / interrupt adapter，以及 OpenAI Agents SDK handoff / tracing adapter。
+6. 将持久运行器扩展到共享 PostgreSQL 检查点与多 Worker 调度。
 7. 将外部检索能力暴露为 MCP tools，把 Wiki 和论文库暴露为 MCP resources。
 8. 引入 RAGAS / DeepEval 数据集评估，并区分 faithfulness、citation precision、recall@k、MRR、nDCG、延迟和成本。
 9. 增加认证、日志脱敏、速率限制、任务队列和生产监控。
